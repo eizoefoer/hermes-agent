@@ -3,6 +3,7 @@
 from pm import install_hint
 import asyncio
 import contextlib
+from contextvars import ContextVar
 import logging
 import os
 import re
@@ -11,6 +12,37 @@ import time
 from agent.redact import redact_sensitive_text
 
 logger = logging.getLogger("tools.send_message_tool")
+
+
+_TELEGRAM_DELIVERY_POLICY = ContextVar('telegram_delivery_policy', default=(False, False))
+
+
+@contextlib.contextmanager
+def telegram_delivery_policy(*, exact_origin=False, private_diagnostics=False):
+    """Opt-in coroutine-local delivery policy; ordinary sends retain their fallbacks.
+
+    Exact-origin callers may not accept parent-chat fallback after a topic refusal.
+    Private diagnostics retain an event without destination/proxy/exception text.
+    No global logger, adapter, credential or routing configuration is changed.
+    """
+    token = _TELEGRAM_DELIVERY_POLICY.set((bool(exact_origin), bool(private_diagnostics)))
+    try:
+        yield
+    finally:
+        _TELEGRAM_DELIVERY_POLICY.reset(token)
+
+
+def _telegram_diagnostic(level, message, *args):
+    if _TELEGRAM_DELIVERY_POLICY.get()[1]:
+        logger.log(level, 'Telegram transport diagnostic (details withheld)')
+    else:
+        logger.log(level, message, *args)
+
+
+def _telegram_thread_fallback(error, kwargs):
+    return (not _TELEGRAM_DELIVERY_POLICY.get()[0]
+            and _is_telegram_thread_not_found(error)
+            and kwargs.get('message_thread_id') is not None)
 
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
@@ -91,7 +123,7 @@ async def _send_telegram_message_with_retry(bot, *, attempts: int = 3, **kwargs)
             delay = _telegram_retry_delay(exc, attempt)
             if delay is None or attempt >= attempts - 1:
                 raise
-            logger.warning("Transient Telegram send failure (attempt %d/%d), retrying in %.1fs: %s",
+            _telegram_diagnostic(logging.WARNING, "Transient Telegram send failure (attempt %d/%d), retrying in %.1fs: %s",
                            attempt + 1, attempts, delay, _sanitize_error_text(exc))
             await asyncio.sleep(delay)
 
@@ -115,10 +147,10 @@ def _telegram_bot(token):
         if not proxy:
             return Bot(token=token)
         from telegram.request import HTTPXRequest
-        logger.info("send_message: standalone Telegram send routed through proxy %s", proxy)
+        _telegram_diagnostic(logging.INFO, "send_message: standalone Telegram send routed through proxy %s", proxy)
         return Bot(token=token, request=HTTPXRequest(proxy=proxy), get_updates_request=HTTPXRequest(proxy=proxy))
     except Exception as proxy_err:
-        logger.warning("send_message: failed to attach Telegram proxy (%s), falling back to direct connection", proxy_err)
+        _telegram_diagnostic(logging.WARNING, "send_message: failed to attach Telegram proxy (%s), falling back to direct connection", proxy_err)
     return Bot(token=token)
 
 
@@ -176,13 +208,13 @@ async def _telegram_send_text_chunk(bot, chat_id, chunk, parse_mode, has_html, t
     except Exception as md_error:
         # Thread not found — retry without message_thread_id so the message still delivers (matching the
         # gateway adapter's fallback behaviour, issue #27012).
-        if _is_telegram_thread_not_found(md_error) and text_kwargs.get("message_thread_id") is not None:
-            logger.warning("Thread %s not found in _send_telegram, retrying without message_thread_id",
+        if _telegram_thread_fallback(md_error, text_kwargs):
+            _telegram_diagnostic(logging.WARNING, "Thread %s not found in _send_telegram, retrying without message_thread_id",
                            text_kwargs.pop("message_thread_id"))
             return await send(chunk, parse_mode)
         err_text = str(md_error).lower()
         if "parse" in err_text or "markdown" in err_text or "html" in err_text:
-            logger.warning("Parse mode %s failed in _send_telegram, falling back to plain text: %s",
+            _telegram_diagnostic(logging.WARNING, "Parse mode %s failed in _send_telegram, falling back to plain text: %s",
                            parse_mode, _sanitize_error_text(md_error))
             return await send(chunk if has_html else _strip_mdv2_safe(chunk), None)
         raise
@@ -224,11 +256,11 @@ async def _telegram_send_one_media(bot, chat_id, media_path, is_voice, *, captio
                 return await _telegram_send_media(bot, chat_id, f, ext, is_voice, force_document, **media_kwargs)
             except Exception as media_err:
                 err_text = str(media_err).lower()
-                if _is_telegram_thread_not_found(media_err) and media_kwargs.get("message_thread_id"):
-                    logger.warning("Thread %s not found for media send, retrying without message_thread_id",
+                if _telegram_thread_fallback(media_err, media_kwargs) and media_kwargs.get("message_thread_id"):
+                    _telegram_diagnostic(logging.WARNING, "Thread %s not found for media send, retrying without message_thread_id",
                                    media_kwargs.pop("message_thread_id"))
                 elif media_kwargs.get("parse_mode") and ("parse" in err_text or "caption" in err_text):
-                    logger.warning("Caption parse failed for media send, retrying plain: %s",
+                    _telegram_diagnostic(logging.WARNING, "Caption parse failed for media send, retrying plain: %s",
                                    _sanitize_error_text(media_err))
                     media_kwargs.pop("parse_mode", None)
                     if not has_html and media_kwargs.get("caption"):
@@ -282,7 +314,7 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
         for media_path, is_voice in media_files:
             if not os.path.exists(media_path):
                 warnings.append(f"Media file not found, skipping: {media_path}")
-                logger.warning(warnings[-1])
+                _telegram_diagnostic(logging.WARNING, warnings[-1])
                 # Caption mode suppressed the text send; the file is gone, so deliver the words alone.
                 if _tg_caption is not None and last_msg is None:
                     try:
@@ -290,7 +322,7 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
                             bot, chat_id=int_chat_id, text=_tg_caption, parse_mode=send_parse_mode, **text_kwargs)
                         _tg_caption = None  # delivered — don't re-caption a later file
                     except Exception as _cap_err:
-                        logger.warning("Telegram caption-fallback send failed for missing media: %s",
+                        _telegram_diagnostic(logging.WARNING, "Telegram caption-fallback send failed for missing media: %s",
                                        _sanitize_error_text(_cap_err))
                 continue
             try:
@@ -299,7 +331,7 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
                     has_html=_has_html, thread_kwargs=thread_kwargs, force_document=force_document)
             except Exception as e:
                 warnings.append(_sanitize_error_text(f"Failed to send media {media_path}: {e}"))
-                logger.error(warnings[-1])
+                _telegram_diagnostic(logging.ERROR, warnings[-1])
         if last_msg is None:
             return {"error": _NO_DELIVERABLE, **({"warnings": warnings} if warnings else {})}
         return _success("telegram", chat_id, warnings, message_id=str(last_msg.message_id))
