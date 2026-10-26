@@ -12,18 +12,21 @@ platforms:
     extra:
       project_routing:
         enabled: true
+        model_inference: true # optional; failures fall through to the normal session
+        inference_timeout: 8
         eligible_projects: [alpha, beta]
         aliases:
           alpha: [first-project]
           beta: [second-project]
         references: {} # slug -> exact authored repository, PR or task references
+        context_roots: {} # optional slug -> additional Obsidian/RAG folders
 ```
 
 The equivalent `telegram.project_routing` block is also supported. Set `telegram.project_routing.enabled` to opt in, `telegram.project_routing.eligible_projects` to the allowed registry IDs or slugs, `telegram.project_routing.aliases` to a mapping of slugs to authored names, and `telegram.project_routing.references` to a mapping of slugs to exact authored repository, PR or task references. Paths come exclusively from the native project registry. A changed workspace requires a new isolated session; the gateway refuses to combine an old workspace association with a different folder.
 
-Direct authored names, aliases and configured references, and durable replies to bot messages, select a project. Conflicting evidence or an unknown request produces one expiring inline project choice. Selecting it submits the original input, including attachments, rather than creating a replacement request. Quoted and forwarded text is not routing authority. Voice is transcribed before selection. Routing keeps individual text and media inputs separate, including album items; each item needs authored project context or a durable reply anchor. This preserves input identity and prevents captions for different projects from being merged.
+Direct authored names, aliases and configured references, and durable replies to bot messages, select a project. When `model_inference` is enabled, otherwise unresolved input is compared with bounded evidence from each eligible project's registry workspace and configured `context_roots`. A high-confidence result selects that project. Provider failure, low confidence and general conversation fall through to the ordinary Hermes session, where the normal model and tools remain available. Genuine multi-project ambiguity produces one expiring inline project choice. Selecting it submits the original input, including attachments, rather than creating a replacement request. Quoted and forwarded text is not routing authority. Voice is transcribed before selection. Routing keeps individual text and media inputs separate, including album items; each item needs authored project context or a durable reply anchor. This preserves input identity and prevents captions for different projects from being merged.
 
-`status`, `project status` and `all projects status` return up to sixteen eligible project pointers from native session state. They do not read transcripts or repository files, invoke a model, or expose mutation tools. Unknown work requires a project choice.
+`project status` and `all projects status` return up to sixteen eligible project pointers from native session state. They do not read transcripts or repository files, invoke a model, or expose mutation tools. Plain `status` is an ordinary Hermes message.
 
 Project sessions are partitioned by bot, profile, sender and visibility. Private and group histories remain separate. Inputs for one project serialize through the native FIFO; different projects can run concurrently. A fresh project session receives repository handoff pointers instead of copied physical chat history. Compression follows native session lineage. Missing, ended or archived mappings get a fresh session.
 

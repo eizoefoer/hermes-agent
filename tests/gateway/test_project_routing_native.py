@@ -96,9 +96,9 @@ async def test_two_origins_one_target_fifo_and_two_targets_concurrent(routed):
 
 
 @pytest.mark.asyncio
-async def test_unknown_input_shows_durable_buttons_and_selection_runs_original_once(routed):
+async def test_ambiguous_input_shows_durable_buttons_and_selection_runs_original_once(routed):
     r = routed
-    original = r.incoming('inspect the repository', 17)
+    original = r.incoming('compare trading and cashflow', 17)
     await r.adapter.handle_message(original)
     await async_wait_until(lambda: bool(r.sent), timeout=15, what='project choice')
     assert not r.calls
@@ -151,8 +151,21 @@ async def test_group_cannot_resume_private_history_or_use_another_principal_anch
     stranger = r.incoming('continue', 19, user='43')
     stranger.reply_to_message_id = '701'
     await r.adapter.handle_message(stranger)
-    await async_wait_until(lambda: len(r.sent) == 3, timeout=15, what='other principal choice')
-    assert len(r.calls) == 2 and 'reply_markup' in r.sent[2]
+    await async_wait_until(lambda: len(r.sent) == 3, timeout=15, what='other principal general reply')
+    assert len(r.calls) == 3 and 'reply_markup' not in r.sent[2]
+    assert r.calls[2][1] != r.calls[0][1]
+
+
+@pytest.mark.asyncio
+async def test_unknown_and_plain_status_use_normal_hermes_session(routed):
+    r = routed
+    await r.adapter.handle_message(r.incoming('inspect the repository', 31))
+    await async_wait_until(lambda: len(r.calls) == 1, timeout=15, what='general input executes')
+    await r.adapter.handle_message(r.incoming('Status?', 32))
+    await async_wait_until(lambda: len(r.calls) == 2, timeout=15, what='plain status executes')
+    assert [call[0].text for call in r.calls] == ['inspect the repository', 'Status?']
+    assert all('reply_markup' not in sent for sent in r.sent)
+    assert all(route_of(call[0].source) is None for call in r.calls)
 
 
 @pytest.mark.asyncio

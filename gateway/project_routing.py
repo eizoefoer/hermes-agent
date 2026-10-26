@@ -15,6 +15,10 @@ class ProjectChoiceRequired(ValueError):
     """No single project has explicit routing authority; no work may execute."""
 
 
+class ProjectRouteUnresolved(ValueError):
+    """No deterministic project evidence exists; semantic inference may still decide."""
+
+
 @dataclass(frozen=True)
 class ProjectRoute:
     receipt_id: str
@@ -109,6 +113,8 @@ def pin_project_route(db, event, *, config, home, bot, profile):
     if not registry.is_file():
         raise ProjectChoiceRequired('Register a project with hermes project create first.')
     projects = eligible_projects(home, config)
+    if not projects:
+        raise ProjectChoiceRequired('No eligible project is available for routing.')
     with projects_db.connect_closing(registry) as conn:
         registered = projects_db.list_projects(conn, include_archived=True)
     direct = _matches(_authored(event), registered, config)
@@ -128,6 +134,12 @@ def pin_project_route(db, event, *, config, home, bot, profile):
     if not selected:
         selected = _matches(source.chat_topic or '', projects, config)
         reason = 'topic'
+    inferred = getattr(event, '_project_routing_inferred_project', None)
+    if not selected and inferred:
+        selected = {p.id for p in projects if p.slug == inferred}
+        reason = 'inferred'
+    if not selected:
+        raise ProjectRouteUnresolved('No deterministic project route.')
     if len(selected) != 1:
         raise ProjectChoiceRequired('Choose one project explicitly; this input has no unique project authority.')
     project = next((p for p in projects if p.id in selected), None)
@@ -192,7 +204,7 @@ def routing_context(runner, source):
 
 def is_project_status(event):
     return (not event.internal and not event.get_command()
-            and re.fullmatch(r'(?:all |project |all projects )?status[?.!]*',
+            and re.fullmatch(r'(?:project status|all projects status)[?.!]*',
                              _authored(event).strip(), re.IGNORECASE) is not None)
 
 
@@ -227,6 +239,22 @@ async def route_inbound(runner, authority, event):
         return None
     try:
         return pin_project_route(authority.db, event, config=config, home=home, bot=bot, profile=profile)
+    except ProjectRouteUnresolved:
+        from gateway.project_routing_inference import CHOICE, GENERAL, infer_project
+        inferred = await infer_project(event, eligible_projects(home, config), config)
+        if inferred not in (GENERAL, CHOICE):
+            event._project_routing_inferred_project = inferred
+            try:
+                return pin_project_route(authority.db, event, config=config, home=home, bot=bot, profile=profile)
+            finally:
+                delattr(event, '_project_routing_inferred_project')
+        if inferred == GENERAL:
+            from hermes_state_project_routing import settle_input
+            settle_input(authority.db, rid)
+            return None
+        from gateway.project_choices import prepare_choice
+        prepare_choice(authority.db, event, home=home, bot=bot, profile=profile, config=config)
+        return None
     except ProjectChoiceRequired:
         from gateway.project_choices import prepare_choice
         prepare_choice(authority.db, event, home=home, bot=bot, profile=profile, config=config)

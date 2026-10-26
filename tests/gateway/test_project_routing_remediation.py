@@ -74,7 +74,7 @@ async def test_chosen_before_crash_recovers_original_attachment_once_with_curren
     r = routed
     doc = tmp_path / 'original.txt'
     doc.write_text('original attachment')
-    original = r.incoming('inspect this repository', 17)
+    original = r.incoming('compare trading and cashflow repositories', 17)
     original.message_type = MessageType.DOCUMENT
     original.media_urls, original.media_types = [str(doc)], ['text/plain']
     await r.adapter.handle_message(original)
@@ -135,7 +135,7 @@ async def test_expired_choice_releases_media_but_pending_choice_holds_it(routed,
     r = routed
     doc = tmp_path / 'choice.txt'
     doc.write_text('choice')
-    ev = r.incoming('inspect file', 1)
+    ev = r.incoming('compare this trading and cashflow file', 1)
     ev.message_type = MessageType.DOCUMENT
     ev.media_urls, ev.media_types = [str(doc)], ['text/plain']
     await r.adapter.handle_message(ev)
@@ -179,7 +179,7 @@ async def test_expired_choice_before_admission_is_collectible_but_captured_input
     r = routed
     doc = tmp_path / 'captured.txt'
     doc.write_text('captured')
-    ev = r.incoming('inspect file', 1)
+    ev = r.incoming('compare this trading and cashflow file', 1)
     from gateway.platforms.event import MessageType
     ev.message_type = MessageType.DOCUMENT
     ev.media_urls, ev.media_types = [str(doc)], ['text/plain']

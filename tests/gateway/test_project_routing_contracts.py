@@ -173,7 +173,7 @@ async def test_media_and_reconcile_edits_record_reply_anchors(routed, monkeypatc
 async def test_choice_revocation_does_not_consume_selection(routed):
     from hermes_state_project_routing import get_choice
     r = routed
-    await r.adapter.handle_message(r.incoming('inspect the repository', 1))
+    await r.adapter.handle_message(r.incoming('compare trading and cashflow', 1))
     await idle(r)
     button = r.sent[0]['reply_markup'].inline_keyboard[0][0]
     token = button.callback_data.split(':')[1]

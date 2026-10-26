@@ -67,7 +67,7 @@ def test_receipt_pins_target_under_retry_and_rejects_changed_input(tmp_path):
 
 
 def test_direct_conflict_never_selects_topic_or_quote(tmp_path):
-    from gateway.project_routing import pin_project_route, ProjectChoiceRequired
+    from gateway.project_routing import pin_project_route, ProjectChoiceRequired, ProjectRouteUnresolved
     register_projects(tmp_path, tmp_path)
     db = SessionDB(tmp_path / 'state.db')
     kwargs = dict(config=settings(), home=tmp_path, bot='bot', profile='default')
@@ -78,7 +78,7 @@ def test_direct_conflict_never_selects_topic_or_quote(tmp_path):
             pin_project_route(db, ev, **kwargs)
         ev = event('please fix this', mid='18')
         ev.reply_to_text = 'trading'
-        with pytest.raises(ProjectChoiceRequired):
+        with pytest.raises(ProjectRouteUnresolved):
             pin_project_route(db, ev, **kwargs)
     finally:
         db.close()
