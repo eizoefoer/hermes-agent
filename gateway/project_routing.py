@@ -226,12 +226,20 @@ async def route_inbound(runner, authority, event):
     payload = _snapshot_native(runner, event, capture_provenance(runner, event),
                                fresh_roles=bool(event.source.role_authorized))
     payload['project_routing_authored'] = bool(_authored(event)) or not bool(event.text)
-    captured = capture_input(authority.db, rid, digest_input(event), payload)
+    current_digest = digest_input(event)
+    # Adapter and runner see the same event after trusted STT changes its text.
+    # Reuse ingress identity only for that exact prepared representation and origin.
+    prepared_identity = getattr(event, '_project_routing_prepared_identity', None)
+    ingress_digest = current_digest
+    if prepared_identity is not None and prepared_identity[:2] == (rid, current_digest):
+        ingress_digest = prepared_identity[2]
+    captured = capture_input(authority.db, rid, ingress_digest, payload)
     text = captured['prepared_text']
     if text is None:
         text, _ = await runner._transcribe_pending_audio_event_once(event)
         text = prepare_input(authority.db, rid, text if text is not None else event.text)
     event.text = text
+    event._project_routing_prepared_identity = (rid, digest_input(event), ingress_digest)
     if is_project_status(event):
         event.source._project_status = project_status(authority.db, event.source, home, bot, profile, config)
         from hermes_state_project_routing import settle_input
