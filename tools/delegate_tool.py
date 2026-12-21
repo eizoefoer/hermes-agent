@@ -510,6 +510,8 @@ def _preserve_parent_mcp_toolsets(
 
 
 DEFAULT_MAX_ITERATIONS = 50
+# Bounds caller-supplied task material, not the model token window.
+_MAX_HANDOFF_BYTES = 16 * 1024
 DEFAULT_CHILD_TIMEOUT = 600  # seconds before a child agent is considered stuck
 _HEARTBEAT_INTERVAL = 30  # seconds between parent activity heartbeats during delegation
 # Stale-heartbeat thresholds. A child with no API-call progress is either:
@@ -1114,7 +1116,7 @@ def _build_child_agent(
         max_iterations=max_iterations,
         max_tokens=getattr(parent_agent, "max_tokens", None),
         reasoning_config=child_reasoning,
-        prefill_messages=getattr(parent_agent, "prefill_messages", None),
+        prefill_messages=None,  # Do not replay parent turns in a fresh worker.
         fallback_model=parent_fallback,
         enabled_toolsets=child_toolsets,
         quiet_mode=True,
@@ -1987,16 +1989,6 @@ def delegate_task(
         )
     effective_max_iter = default_max_iter
 
-    # Resolve delegation credentials (provider:model pair).
-    # When delegation.provider is configured, this resolves the full credential
-    # bundle (base_url, api_key, api_mode) via the same runtime provider system
-    # used by CLI/gateway startup.  When unconfigured, returns None values so
-    # children inherit from the parent.
-    try:
-        creds = _resolve_delegation_credentials(cfg, parent_agent)
-    except ValueError as exc:
-        return tool_error(str(exc))
-
     # Normalize to task list
     max_children = _get_max_concurrent_children()
     recovered_tasks, tasks_error = _recover_tasks_from_json_string(tasks)
@@ -2025,14 +2017,43 @@ def delegate_task(
     if not task_list:
         return tool_error("No tasks provided.")
 
-    # Validate each task has a goal
+    # Validate the entire batch before resolving routes or constructing any child.
     for i, task in enumerate(task_list):
         if not isinstance(task, dict):
             return tool_error(
                 f"Task {i} must be an object, got {type(task).__name__}."
             )
-        if not task.get("goal", "").strip():
-            return tool_error(f"Task {i} is missing a 'goal'.")
+        task_goal = task.get("goal")
+        task_context = task.get("context")
+        if not isinstance(task_goal, str) or not task_goal.strip():
+            return tool_error(f"Task {i} requires a non-empty string 'goal'.")
+        if task_context is not None and not isinstance(task_context, str):
+            return tool_error(f"Task {i} requires a string 'context' when provided.")
+        try:
+            handoff_bytes = len(task_goal.encode("utf-8")) + len(
+                (task_context or "").encode("utf-8")
+            )
+        except UnicodeEncodeError:
+            return tool_error(f"Task {i} goal and context must be valid UTF-8 text.")
+        if handoff_bytes > _MAX_HANDOFF_BYTES:
+            return tool_error(
+                f"Task {i} goal and context exceed the worker handoff limit. "
+                "Send a shorter handoff with the required constraints and reference "
+                "authorized source files instead of pasting whole transcripts or logs.",
+                task_index=i,
+                handoff_bytes=handoff_bytes,
+                limit_bytes=_MAX_HANDOFF_BYTES,
+            )
+
+    # Resolve delegation credentials (provider:model pair).
+    # When delegation.provider is configured, this resolves the full credential
+    # bundle (base_url, api_key, api_mode) via the same runtime provider system
+    # used by CLI/gateway startup.  When unconfigured, returns None values so
+    # children inherit from the parent.
+    try:
+        creds = _resolve_delegation_credentials(cfg, parent_agent)
+    except ValueError as exc:
+        return tool_error(str(exc))
 
     overall_start = time.monotonic()
     results = []
@@ -2557,8 +2578,12 @@ def _build_top_level_description() -> str:
         "'interrupted' and its work is discarded. Children cannot continue "
         "in the background.\n\n"
         "IMPORTANT:\n"
-        "- Subagents have NO memory of your conversation. Pass all relevant "
-        "info (file paths, error messages, constraints) via the 'context' field.\n"
+        "- Subagents do not inherit parent conversation or prefill. State the "
+        "goal, required constraints, and acceptance check; use 'context' for "
+        "relevant paths, exact errors, and checkpoints. Goal and context combined "
+        f"must fit in {_MAX_HANDOFF_BYTES:,} UTF-8 bytes per task. Use references "
+        "to authorized artifacts, not full transcripts. Oversized batches are "
+        "rejected before any worker starts; handoffs are never silently truncated.\n"
         "- If the user is writing in a non-English language, or asked for "
         "output in a specific language / tone / style, say so in 'context' "
         "(e.g. \"respond in Chinese\", \"return output in Japanese\"). "
