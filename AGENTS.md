@@ -40,6 +40,16 @@ Do not consume them on activities that provide little practical benefit.
 
 Automatically select appropriate models and reasoning levels. Reserve stronger models for problems that genuinely require them.
 
+### Fresh worker handoffs
+
+Give each delegated worker a self-contained outcome, scope, required constraints,
+current checkpoint, and acceptance check. Point to authorized files, commits,
+or evidence instead of pasting conversation history, full logs, or project memory.
+Do not assume fresh workers inherit parent conversation or prefill. Native
+`delegate_task` accepts at most 16 KiB of combined goal and context (UTF-8)
+per worker; if rejected, shorten incidental background, not requirements or
+safeguards. The limit is on the handoff, not the whole model prompt or session.
+
 ## 7. Minimize human intervention
 Make routine implementation decisions autonomously. Fix ordinary errors within bounded retries. Continue through authorized development tasks without unnecessary approval checkpoints.
 
