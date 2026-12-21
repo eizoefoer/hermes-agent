@@ -1,7 +1,6 @@
 """Test that opencode-go appears in /model list when credentials are set."""
 
-import os
-from unittest.mock import patch
+import pytest
 
 from hermes_cli.model_switch import list_authenticated_providers
 
@@ -22,39 +21,42 @@ _OPENCODE_GO_REQUIRED = {
 }
 
 
-@patch.dict(os.environ, {"OPENCODE_GO_API_KEY": "test-key"}, clear=False)
-def test_opencode_go_appears_when_api_key_set():
-    """opencode-go should appear in list_authenticated_providers when OPENCODE_GO_API_KEY is set."""
+@pytest.fixture(autouse=True)
+def _stub_remote_catalogs(monkeypatch):
+    monkeypatch.setattr("agent.models_dev.fetch_models_dev", lambda: {})
+    monkeypatch.setattr("providers.base.ProviderProfile.fetch_models", lambda *_a, **_kw: None)
+    monkeypatch.setattr("hermes_cli.models.get_curated_nous_model_ids", lambda: [])
+    monkeypatch.setattr("hermes_cli.models.fetch_ollama_cloud_models", lambda: [])
+
+
+@pytest.mark.parametrize("registry_available", [False, True])
+def test_opencode_go_appears_when_api_key_set(monkeypatch, registry_available):
+    """The keyed picker preserves the curated floor with or without registry data."""
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "test-key")
+    extra_model = "mimo-v2.5-pro"
+    if registry_available:
+        registry = {"opencode-go": {"models": {extra_model: {"tool_call": True}}}}
+        monkeypatch.setattr("agent.models_dev.fetch_models_dev", lambda: registry)
+
     providers = list_authenticated_providers(current_provider="openrouter", max_models=50)
 
     # Find opencode-go in results
     opencode_go = next((p for p in providers if p["slug"] == "opencode-go"), None)
 
     assert opencode_go is not None, "opencode-go should appear when OPENCODE_GO_API_KEY is set"
-    # Behavior check: the curated floor must be present. The list may also
-    # include extra models.dev entries (e.g. mimo-v2.5-pro) when the registry
-    # is reachable — that's the whole point of the models.dev-preferred merge
-    # introduced for opencode-go, so don't pin to an exact list here.
     present = set(opencode_go["models"])
     missing = _OPENCODE_GO_REQUIRED - present
     assert not missing, (
         f"opencode-go picker should include the curated floor; missing: {sorted(missing)}. "
         f"Got: {opencode_go['models']}"
     )
-    # opencode-go can appear as "built-in" (from PROVIDER_TO_MODELS_DEV when
-    # models.dev is reachable) or "hermes" (from HERMES_OVERLAYS fallback when
-    # the API is unavailable, e.g. in CI).
-    assert opencode_go["source"] in {"built-in", "hermes"}
+    assert opencode_go["source"] == ("built-in" if registry_available else "hermes")
+    if registry_available:
+        assert extra_model in present
 
 
-def test_opencode_go_not_appears_when_no_creds():
-    """opencode-go should NOT appear when no credentials are set."""
-    # Ensure OPENCODE_GO_API_KEY is not set
-    env_without_key = {k: v for k, v in os.environ.items() if k != "OPENCODE_GO_API_KEY"}
-
-    with patch.dict(os.environ, env_without_key, clear=True):
-        providers = list_authenticated_providers(current_provider="openrouter")
-
-        # opencode-go should not be in results
-        opencode_go = next((p for p in providers if p["slug"] == "opencode-go"), None)
-        assert opencode_go is None, "opencode-go should not appear without credentials"
+def test_opencode_go_not_appears_when_no_creds(monkeypatch):
+    """opencode-go should not appear when no credentials are set."""
+    monkeypatch.delenv("OPENCODE_GO_API_KEY", raising=False)
+    providers = list_authenticated_providers(current_provider="openrouter")
+    assert all(provider["slug"] != "opencode-go" for provider in providers)

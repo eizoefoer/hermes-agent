@@ -126,9 +126,15 @@ def _run_switch(raw_input: str, **extra):
         # For other providers, return empty so tests don't depend on them.
         return []
 
-    with patch(
-        "hermes_cli.model_switch.list_provider_models",
-        side_effect=fake_list_provider_models,
+    # Validation probes the endpoint again after the switch resolves the
+    # requested model. Keep both probes on the same catalog snapshot.
+    with (
+        patch(
+            "hermes_cli.model_switch.list_provider_models",
+            side_effect=fake_list_provider_models,
+        ),
+        patch("hermes_cli.models.fetch_api_models", return_value=_OPENCODE_GO_LIVE),
+        patch("agent.models_dev.fetch_models_dev", return_value={}),
     ):
         return switch_model(raw_input=raw_input, **defaults)
 
