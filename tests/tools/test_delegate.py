@@ -183,6 +183,52 @@ class TestDelegateTask(unittest.TestCase):
         result = json.loads(delegate_task(tasks=[{"context": "no goal here"}], parent_agent=parent))
         self.assertIn("error", result)
 
+    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("tools.delegate_tool._build_child_agent")
+    def test_oversized_batch_is_rejected_before_routing_or_spawn(self, build, resolve):
+        # 8,192 multibyte characters are 16 KiB before adding the goal.
+        goal = "Keep this constraint"
+        result = json.loads(delegate_task(
+            tasks=[{"goal": "Valid sibling"}, {"goal": goal, "context": "é" * 8192}],
+            parent_agent=_make_mock_parent(),
+        ))
+
+        self.assertIn("worker handoff limit", result["error"])
+        self.assertEqual(result["task_index"], 1)
+        self.assertEqual(result["handoff_bytes"], 16384 + len(goal))
+        self.assertEqual(result["limit_bytes"], 16384)
+        self.assertNotIn(goal, result["error"])
+        build.assert_not_called()
+        resolve.assert_not_called()
+
+    @patch("tools.delegate_tool._run_single_child")
+    @patch("run_agent.AIAgent")
+    def test_fresh_child_gets_full_in_budget_handoff_without_prefill(self, agent, run):
+        parent = _make_mock_parent()
+        parent.prefill_messages = [{"role": "user", "content": "parent-only transcript"}]
+        goal = "Verify acceptance."
+        context = "x" * (16384 - len(goal) - len("Keep requirement.")) + "Keep requirement."
+        run.return_value = {"status": "completed", "summary": "verified", "api_calls": 0}
+
+        result = json.loads(delegate_task(goal=goal, context=context, parent_agent=parent))
+
+        self.assertEqual(result["results"][0]["status"], "completed")
+        kwargs = agent.call_args.kwargs
+        self.assertFalse(kwargs.get("prefill_messages"))
+        self.assertIn(context, kwargs["ephemeral_system_prompt"])
+        self.assertIn(goal, kwargs["ephemeral_system_prompt"])
+        self.assertNotIn("parent-only transcript", kwargs["ephemeral_system_prompt"])
+        self.assertTrue(kwargs["skip_context_files"])
+        self.assertTrue(kwargs["skip_memory"])
+        run.assert_called_once()
+
+    @patch("tools.delegate_tool._build_child_agent")
+    def test_single_oversized_goal_is_rejected_without_spawning(self, build):
+        result = json.loads(delegate_task(goal="x" * 16385, parent_agent=_make_mock_parent()))
+
+        self.assertEqual(result["handoff_bytes"], 16385)
+        build.assert_not_called()
+
     @patch("tools.delegate_tool._run_single_child")
     def test_single_task_mode(self, mock_run):
         mock_run.return_value = {
