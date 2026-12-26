@@ -1,0 +1,177 @@
+"""Single approved synthetic brief. Run inside the dedicated publisher sandbox."""
+import hashlib
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+
+def stage(root, name, page):
+    with tempfile.NamedTemporaryFile(dir=root, delete=False) as out:
+        out.write(page)
+    os.replace(out.name, root / name)
+    if (root / name).read_bytes() != page:
+        raise ValueError("preview readback failed")
+
+
+def retain_staged(stream, directory):
+    """Trusted parent only. Never forward HTML to the gateway or overwrite a build."""
+    header, separator, page = stream.partition(b"\n")
+    expected = b"staged 02f6e7ca0e05a86ca2c9eca8d7d1f28da416f2fa717ef7d44dcc2d19c433054c"
+    if header != expected or not separator or len(page) != 10564:
+        raise ValueError("invalid staged handoff")
+    if hashlib.sha256(page).hexdigest() != "4a99dddbff7ae1549cf4d8b1bdcb4f9f17105315dfcdcc7eb45c9b32b1846062":
+        raise ValueError("staged page mismatch")
+    if (directory.is_symlink() or not directory.is_dir()
+            or directory.stat().st_uid != os.geteuid() or directory.stat().st_mode & 0o077):
+        raise ValueError("private review directory required")
+    target = directory / (expected.split()[1].decode("ascii") + ".html")
+    with tempfile.NamedTemporaryFile(dir=directory) as tmp:
+        tmp.write(page)
+        tmp.flush()
+        os.fchmod(tmp.fileno(), 0o400)
+        os.fsync(tmp.fileno())
+        os.link(tmp.name, target)
+    fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if target.read_bytes() != page:
+        raise ValueError("retained page mismatch")
+    return header + separator
+
+
+def publish_marks(page):
+    if hashlib.sha256(page).hexdigest() != "71f8d56204bf0d825a2e2ddd0336b31163760fe357f1f2433cab27bc77c393a5":
+        raise ValueError("unreviewed preview")
+    root = Path('/tmp/preview')
+    root.mkdir(mode=0o700)
+    stage(root, "marks.html", page)
+
+
+def publish():
+    root = Path('/tmp/preview')
+    root.mkdir(mode=0o700)
+    cards = [(3, 4), (6, 7), (8, 9)]
+    body = ''.join(f'<details><summary>{a} × {b}</summary>{a*b}</details>'
+                   for a, b in cards)
+    page = ("""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Quick recall</title><style>
+body{margin:10vh auto;padding:0 6%;max-width:30rem;background:#102139;color:white;font:18px system-ui}
+details{background:#213955;border-radius:16px;padding:20px;margin:16px 0;color:#85f4cc;font-size:2rem}
+summary{cursor:pointer;color:white;font-size:1.3rem;line-height:48px}
+</style><main><h1>Quick recall</h1><p>Tap a card to reveal its answer. Tap again to hide.</p>"""
+            + body + '</main></html>').encode()
+    stage(root, 'index.html', page)
+    print(hashlib.sha256(page).hexdigest())
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] != ['quick-recall']:
+        sys.exit('Expected quick-recall')
+    publish()
+
+
+def deliver_review(peer, state, assess):
+    """Supervisor only. Consume the fixed delivery slot before starting the operator."""
+    import socket
+    try:
+        return _deliver_review(peer, state, assess)
+    finally:
+        # End the one-shot reply even if the supervisor retains the socket
+        # while it records an operator failure. Preserve the original error.
+        try:
+            peer.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def _deliver_review(peer, state, assess):
+    brief = bytearray()
+    while len(brief) <= 4096:
+        part = peer.recv(4097 - len(brief))
+        if not part:
+            break
+        brief.extend(part)
+    if hashlib.sha256(brief).hexdigest() != "bc638de0f1386112e9bc94c0dd41a60e2ac8a3641413e0e98931e288ac86c726":
+        raise ValueError("unexpected delivery brief")
+    if (state.is_symlink() or not state.is_dir() or state.stat().st_uid != os.geteuid()
+            or state.stat().st_mode & 0o077):
+        raise ValueError("private delivery root required")
+    receipt = b"02f6e7ca0e05a86ca2c9eca8d7d1f28da416f2fa717ef7d44dcc2d19c433054c"
+    try:
+        (state / receipt.decode("ascii")).mkdir(mode=0o700)
+    except FileExistsError:
+        peer.sendall(b"reserved " + receipt + b"\n")
+        return False
+    fd = os.open(state, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        page = assess(bytes(brief))
+    except TimeoutError:
+        peer.sendall(b"timeout " + receipt + b"\n")
+        raise
+    reply = retain_staged(b"staged " + receipt + b"\n" + page, state)
+    peer.sendall(reply)
+    return True
+
+
+def deliver_points(peer, state, reviewer=None, *, open_reviewer=None):
+    """Accept an isolated socket or a trusted nonblocking supervisor launcher.
+
+    The launcher returns a connected local socket. Its supervisor owns process
+    cleanup after the reply, outside the gateway deadline.
+    """
+    if (reviewer is None) == (open_reviewer is None):
+        raise ValueError("expected exactly one reviewer source")
+
+    def assess(brief):
+        import time
+        deadline = time.monotonic() + 8
+        if open_reviewer is None:
+            return exchange(reviewer, brief, deadline)
+        # Called only after validation and durable reservation. Pass no user input.
+        import socket
+        channel = open_reviewer()
+        if not isinstance(channel, socket.socket):
+            raise ValueError("expected a reviewer socket")
+        with channel:
+            return exchange(channel, brief, deadline)
+
+    def exchange(reviewer, brief, deadline):
+        import socket
+        import time
+        if reviewer.family != socket.AF_UNIX or reviewer.type != socket.SOCK_STREAM:
+            raise ValueError("expected an isolated local reviewer stream")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("review deadline")
+        reviewer.settimeout(remaining)
+        reviewer.sendall(brief)
+        reviewer.shutdown(socket.SHUT_WR)
+        data = bytearray()
+        while len(data) < 10565:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("review deadline")
+            reviewer.settimeout(remaining)
+            chunk = reviewer.recv(10565 - len(data))
+            if not chunk:
+                break
+            data.extend(chunk)
+        page = bytes(data)
+        if time.monotonic() >= deadline or page == b"assessment-timeout\n":
+            raise TimeoutError("review deadline")
+        if len(page) != 10564:
+            raise ValueError("incomplete or excessive reviewer response")
+        return page
+
+    if reviewer is None:
+        return deliver_review(peer, state, assess)
+    with reviewer:
+        return deliver_review(peer, state, assess)
