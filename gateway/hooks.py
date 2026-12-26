@@ -184,6 +184,7 @@ class HookRegistry:
         self,
         event_type: str,
         context: Optional[Dict[str, Any]] = None,
+        *, fail_closed: bool = False,
     ) -> List[Any]:
         """Fire handlers and return their non-None return values in order.
 
@@ -192,7 +193,7 @@ class HookRegistry:
         allow/deny/rewrite the command before normal dispatch).
 
         Exceptions from individual handlers are logged but do not abort the
-        remaining handlers.
+        remaining handlers unless fail_closed is requested.
         """
         if context is None:
             context = {}
@@ -206,5 +207,7 @@ class HookRegistry:
                 if result is not None:
                     results.append(result)
             except Exception as e:
+                if fail_closed:
+                    raise
                 print(f"[hooks] Error in handler for '{event_type}': {e}", flush=True)
         return results

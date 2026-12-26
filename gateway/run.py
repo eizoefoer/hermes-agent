@@ -1800,8 +1800,13 @@ class GatewayRunner:
     _session_model_overrides: Dict[str, Dict[str, str]] = {}
     _session_reasoning_overrides: Dict[str, Dict[str, Any]] = {}
 
-    def __init__(self, config: Optional[GatewayConfig] = None):
+    def __init__(self, config: Optional[GatewayConfig] = None, *, review_channel=None):
         global _gateway_runner_ref
+        if review_channel is not None:
+            from gateway.factory_pilot import ReviewChannel
+            if type(review_channel) is not ReviewChannel:
+                raise TypeError("expected a provisioned private review channel")
+            self._private_factory_pilot = review_channel
         self.config = config or load_gateway_config()
         self.adapters: Dict[Platform, BasePlatformAdapter] = {}
         self._warn_if_docker_media_delivery_is_risky()
@@ -3346,6 +3351,12 @@ class GatewayRunner:
                 session_key,
             )
             return True  # handled (silently dropped); do not fall through
+
+        # Never replay a one-shot owner request after a busy turn or restart.
+        if (getattr(self, "_private_factory_pilot", None) is not None
+                and event.source.platform == Platform.TELEGRAM
+                and event.get_command() == "factory_preview"):
+            return True
 
         # A process-local active marker is never the queue of record. Persist
         # ordinary follow-ups before any local wait/merge so restart recovery
@@ -7675,6 +7686,19 @@ class GatewayRunner:
                     self.pairing_store._record_rate_limit(platform_name, source.user_id)
             return None
         
+        # Only an explicitly provisioned pilot may consume this command.
+        pilot = getattr(self, "_private_factory_pilot", None)
+        preview = pilot is not None and source.platform == Platform.TELEGRAM and event.get_command() == "factory_preview"
+        if preview:
+            from gateway.factory_pilot import PracticeAlreadyReserved, admits_private_build, practice_brief
+
+            if not admits_private_build(event, owner_id=pilot.owner_id, authorized=not is_internal):
+                return None
+            key = self._session_key_for_source(source)
+            if (self._draining or key in self._running_agents
+                    or getattr(self, "_update_prompt_pending", {}).get(key)):
+                return None
+
         # Intercept messages that are responses to a pending /update prompt.
         # The update process (detached) wrote .update_prompt.json; the watcher
         # forwarded it to the user; now the user's reply goes back via
@@ -8262,7 +8286,7 @@ class GatewayRunner:
         # /model openai/gpt-5.5 --provider openrouter reach the /model handler.
         # Preserve built-in precedence; aliases only need early handling when
         # the typed command is not already known.
-        if command and _cmd_def is None:
+        if not preview and command and _cmd_def is None:
             if isinstance(self.config, dict):
                 quick_commands = self.config.get("quick_commands", {}) or {}
             else:
@@ -8286,7 +8310,7 @@ class GatewayRunner:
         # run every command. When set → non-admins can run only commands in
         # ``user_allowed_commands`` (plus the always-allowed floor: /help,
         # /whoami). Plain chat is unaffected — only slash commands gate.
-        if command and canonical and is_gateway_known_command(canonical):
+        if preview or (command and canonical and is_gateway_known_command(canonical)):
             _denied = self._check_slash_access(source, canonical)
             if _denied is not None:
                 return _denied
@@ -8298,7 +8322,7 @@ class GatewayRunner:
         # the previous fire-and-forget emit(): return values are now
         # honored, but handlers that return nothing behave exactly as
         # before (telemetry-style hooks keep working).
-        if command and is_gateway_known_command(canonical):
+        if preview or (command and is_gateway_known_command(canonical)):
             raw_args = event.get_command_args().strip()
             hook_ctx = {
                 "platform": source.platform.value if source.platform else "",
@@ -8310,9 +8334,11 @@ class GatewayRunner:
             }
             try:
                 hook_results = await self.hooks.emit_collect(
-                    f"command:{canonical}", hook_ctx
+                    f"command:{canonical}", hook_ctx, **({"fail_closed": True} if preview else {})
                 )
             except Exception as _hook_err:
+                if preview:
+                    return None
                 logger.debug(
                     "command:%s hook dispatch failed (non-fatal): %s",
                     canonical, _hook_err,
@@ -8333,6 +8359,8 @@ class GatewayRunner:
                 if decision == "handled":
                     message = hook_result.get("message")
                     return message if isinstance(message, str) and message else None
+                if preview:
+                    return None
                 if decision == "rewrite":
                     new_command = str(
                         hook_result.get("command_name", "")
@@ -8345,6 +8373,18 @@ class GatewayRunner:
                     _cmd_def = _resolve_cmd(command) if command else None
                     canonical = _cmd_def.name if _cmd_def else command
                     break
+
+        if preview:
+            if (self._draining or _quick_key in self._running_agents
+                    or getattr(self, "_update_prompt_pending", {}).get(_quick_key)
+                    or self._is_telegram_topic_root_lobby(source)
+                    or not admits_private_build(event, owner_id=pilot.owner_id, authorized=not is_internal)):
+                return None
+            # No Telegram text, credentials, or user data crosses this boundary.
+            try:
+                return await pilot.submit_approved_brief(practice_brief())
+            except PracticeAlreadyReserved:
+                return "This practice run is already reserved. No new work started."
 
         if canonical == "new":
             if self._is_telegram_topic_root_lobby(source):
@@ -20158,7 +20198,7 @@ def _start_cron_ticker(stop_event: threading.Event, adapters=None, loop=None, in
     logger.info("Cron ticker stopped")
 
 
-async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = False, verbosity: Optional[int] = 0) -> bool:
+async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = False, verbosity: Optional[int] = 0, *, review_channel=None) -> bool:
     """
     Start the gateway and run until interrupted.
     
@@ -20311,7 +20351,8 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         if _stderr_level < logging.getLogger().level:
             logging.getLogger().setLevel(_stderr_level)
 
-    runner = GatewayRunner(config)
+    runner = (GatewayRunner(config) if review_channel is None else
+              GatewayRunner(config, review_channel=review_channel))
     
     # Track whether an unexpected signal initiated the shutdown. When an
     # unexpected SIGTERM kills the gateway, we exit non-zero so service
