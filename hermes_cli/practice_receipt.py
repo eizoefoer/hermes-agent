@@ -134,7 +134,7 @@ def assess_points():
             raise TimeoutError("assessment deadline")
         return seconds
 
-    if os.getuid() != 65534:
+    if not hasattr(os, "getuid") or os.getuid() != 65534:
         raise ValueError("isolated reviewer required")
     assets = Path(__file__).parent / "assets" / "practice"
     # Only the fixed, reviewed points archive supplies the change set and tests.

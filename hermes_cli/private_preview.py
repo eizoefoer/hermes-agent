@@ -23,7 +23,7 @@ def retain_staged(stream, directory):
     if hashlib.sha256(page).hexdigest() != "4a99dddbff7ae1549cf4d8b1bdcb4f9f17105315dfcdcc7eb45c9b32b1846062":
         raise ValueError("staged page mismatch")
     if (directory.is_symlink() or not directory.is_dir()
-            or directory.stat().st_uid != os.geteuid() or directory.stat().st_mode & 0o077):
+            or not hasattr(os, "geteuid") or directory.stat().st_uid != os.geteuid() or directory.stat().st_mode & 0o077):
         raise ValueError("private review directory required")
     target = directory / (expected.split()[1].decode("ascii") + ".html")
     with tempfile.NamedTemporaryFile(dir=directory) as tmp:
@@ -97,7 +97,7 @@ def _deliver_review(peer, state, assess):
         brief.extend(part)
     if hashlib.sha256(brief).hexdigest() != "bc638de0f1386112e9bc94c0dd41a60e2ac8a3641413e0e98931e288ac86c726":
         raise ValueError("unexpected delivery brief")
-    if (state.is_symlink() or not state.is_dir() or state.stat().st_uid != os.geteuid()
+    if (state.is_symlink() or not state.is_dir() or not hasattr(os, "geteuid") or state.stat().st_uid != os.geteuid()
             or state.stat().st_mode & 0o077):
         raise ValueError("private delivery root required")
     receipt = b"02f6e7ca0e05a86ca2c9eca8d7d1f28da416f2fa717ef7d44dcc2d19c433054c"
