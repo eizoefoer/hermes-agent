@@ -1,13 +1,16 @@
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 import hashlib
 import json
 import os
+import socket
 
 import pytest
 
 from hermes_cli import factory_review, private_preview
 from hermes_cli.factory_budget import assess_budget
+from tests.cli.test_factory_armed_build import _request_build, directory
 from tests.cli.test_factory_budget import NOW, receipt
 from tests.cli.test_factory_outcome import _fixture as _generation_files
 
@@ -131,8 +134,7 @@ def test_historical_capacity_hold_can_resume_join_review(join, tmp_path):
     assert resumed["outcome"]["tests_executed"] is False
 
 
-def _build_lineage_inputs(join, *, decision="ready", mismatch=None):
-    joined_plan = json.loads((join.run / "plan.json").read_bytes())
+def _worker_plan(joined_plan, *, mismatch=None):
     identity = {key: joined_plan[key] for key in ("task_id", "base", "brief_sha256", "preview_sha256")}
     if mismatch == "task_id":
         identity["task_id"] = "another-task"
@@ -149,7 +151,12 @@ def _build_lineage_inputs(join, *, decision="ready", mismatch=None):
             slot=slot, path=path, source=source, source_sha256=_digest(source.encode()),
             instruction="Return an integer.", output_format="function-v1", **identity, **offline,
         ))
-    plan = _json(dict(workers=2, arms=arms, budget={"generation": 2}, **offline))
+    return _json(dict(workers=2, arms=arms, budget={"generation": 2}, **offline)), identity
+
+
+def _build_lineage_inputs(join, *, decision="ready", mismatch=None):
+    joined_plan = json.loads((join.run / "plan.json").read_bytes())
+    plan, identity = _worker_plan(joined_plan, mismatch=mismatch)
     worker_plan = join.run.parent / "worker-plan.json"
     worker_plan.write_bytes(plan)
     worker_plan.chmod(0o600)
@@ -202,6 +209,103 @@ def _build_lineage_inputs(join, *, decision="ready", mismatch=None):
         dict(worker_plan_sha256=plan_pin, claim_sha256=claim_pin,
              brief_sha256=brief_pin, resumed_from=resumed_from),
     )
+
+
+@pytest.mark.skipif(
+    not hasattr(socket, "SO_PEERCRED") or not hasattr(os, "O_TMPFILE"),
+    reason="requires Linux local peer credentials and anonymous files",
+)
+@pytest.mark.parametrize("unit_receipt", ["ok", "failed", "wrong-commit"])
+def test_operator_join_only_reviews_both_frozen_units(directory, join, unit_receipt):
+    artifacts = {path.name: path.read_bytes() for path in join.run.iterdir()}
+    brief = b'{"task_id":"synthetic"}'
+    brief_pin = _digest(brief)
+    reservation = join.state_dir / brief_pin
+    run, review = reservation / "join", reservation / "review"
+    joined_plan = json.loads(artifacts["plan.json"])
+    result = json.loads(artifacts["result.json"])
+    impact = _json({
+        "context_files_sha256": joined_plan["context_files_sha256"],
+        "review_plan": result["review_plan"],
+        "state": "review_required", "live_dispatch_authorized": False,
+    })
+    identity = dict(brief_sha256=brief_pin, preview_sha256=_digest(impact))
+    joined_plan.update(identity, run=str(run), context_path="context.json")
+    result.update(identity)
+    artifacts["plan.json"] = _json(joined_plan)
+    plan, _ = _worker_plan(joined_plan)
+    pin = _digest(plan)
+    units = tuple(joined_plan["units"])
+    batch = json.loads(artifacts["build-batch.json"])
+    if unit_receipt == "failed":
+        batch["jobs"]["right"]["status"] = "error"
+    elif unit_receipt == "wrong-commit":
+        batch["jobs"]["right"]["value"]["commit"] = "3" * 40
+    artifacts["build-batch.json"] = _json(batch)
+    prepared = ("plan.json", "build.started", "build-batch.json", "left.patch", "right.patch")
+    # Keep the checkpoint valid even when the required unit receipt is invalid.
+    checkpoint = _digest(json.dumps({name: _digest(artifacts[name]) for name in prepared},
+                                    sort_keys=True).encode())
+    result["checkpoint_sha256"] = checkpoint
+    artifacts["result.json"] = _json(result)
+    phases = []
+
+    def factory(command, *arguments, data=b""):
+        args = tuple(os.fspath(arg) for arg in arguments)
+        if command == "check-context":
+            assert data == brief
+            return plan if "--worker-plan" in args else impact
+        assert reservation.is_dir()
+        assert args[args.index("--run") + 1] == str(run)
+        if command == "read-join":
+            phases.append("readback")
+            assert args[args.index("--result-sha256") + 1] == _digest(artifacts["result.json"])
+            return artifacts["joined.patch"]
+        assert command == "build-join" and data == brief
+        start = args.index("--units") + 1
+        assert args[start:start + 2] == units
+        assert args[args.index("--expect-tree") + 1] == joined_plan["expected_tree"]
+        if "--prepare-only" in args:
+            phases.append("prepare")
+            run.mkdir(mode=0o700)
+            for name in prepared:
+                (run / name).write_bytes(artifacts[name])
+            return _json(dict(state="awaiting_join", live_dispatch_authorized=False,
+                              checkpoint_sha256=checkpoint))
+        phases.append("resume")
+        assert args[args.index("--resume-sha256") + 1] == checkpoint
+        for name in ("join.started", "joined.patch", "result.json"):
+            (run / name).write_bytes(artifacts[name])
+        return artifacts["result.json"]
+
+    with ThreadPoolExecutor(1) as executor:
+        def submit():
+            return executor.submit(
+                private_preview.serve_planned_join, directory, join.state_dir,
+                gateway_pid=os.getpid(), brief=brief, plan=plan, plan_sha256=pin,
+                units=units, expected_tree=joined_plan["expected_tree"],
+                context_sha256=joined_plan["context_sha256"], factory=factory, timeout=5,
+            )
+
+        operation = submit()
+        _request_build(directory, operation, pin, "accepted")
+        if unit_receipt != "ok":
+            with pytest.raises(ValueError):
+                operation.result(timeout=5)
+            assert phases and phases[0] == "prepare"
+            assert not list(review.glob("*.json"))
+            return
+
+        verdict = operation.result(timeout=5)
+        assert verdict["phase"] == "review_required"
+        assert verdict["outcome"]["tests_executed"] is False
+        assert tuple(verdict["outcome"]["workers"][slot]["commit"] for slot in ("left", "right")) == units
+        receipt_path = review / f"{_digest(artifacts['plan.json'])}.json"
+        assert _digest(receipt_path.read_bytes()) == verdict["receipt_sha256"]
+        operation = submit()
+        _request_build(directory, operation, pin, "reserved")
+        assert operation.result(timeout=5) is False
+        assert phases == ["prepare", "resume", "readback"]
 
 
 def _snapshot(root):
