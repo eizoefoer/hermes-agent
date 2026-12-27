@@ -2,10 +2,12 @@
 
 from collections.abc import Callable
 from datetime import datetime
-from hashlib import sha256
+from hashlib import sha1, sha256
 import json
 import math
 import re
+
+from hermes_cli.factory_comparison import _worker_edit
 
 
 _SLOTS = ("left", "right")
@@ -303,11 +305,16 @@ def _join_path(value):
                     for part in value.split("/")))
 
 
-def _join_identity(plan, result):
+def _join_identity(plan, result, *, generated=False):
     shared = {"base", "units", "state", "live_dispatch_authorized", "assignments", "task_id",
               "brief_sha256", "preview_sha256"}
+    kind = "generated" if generated else "commit"
     if isinstance(plan, dict) and "context_files_sha256" in plan:
         shared.add("context_files_sha256")
+    if generated:
+        shared.add("generation_batch_sha256")
+        if isinstance(plan, dict) and "output_repair" in plan:
+            shared.add("output_repair")
     if (not isinstance(plan, dict) or not isinstance(result, dict)
             or plan.keys() != shared | {"expected_tree", "root", "run", "context_path", "context_sha256", "sources"}
             or result.keys() != shared | {"tree", "checkpoint_sha256", "patch_sha256", "review_plan",
@@ -315,13 +322,22 @@ def _join_identity(plan, result):
             or any(plan[key] != result[key] for key in shared)
             or not all(_review_required(row) for row in (plan, result))
             or result["candidate_executed"] is not False or result["tests_executed"] is not False):
-        raise ValueError("expected an offline, unexecuted commit join")
+        raise ValueError(f"expected an offline, unexecuted {kind} join")
     units = plan["units"]
     pins = {"brief_sha256", "preview_sha256", "context_sha256"} | (shared & {"context_files_sha256"})
+    if generated:
+        pins.add("generation_batch_sha256")
+        valid_units = units is None and plan["expected_tree"] is None and _matches(_GIT_ID, result["tree"])
+        if "output_repair" in shared and any(type(row["output_repair"]) is not int or row["output_repair"] != 1
+                                             for row in (plan, result)):
+            raise ValueError("invalid generated join repair budget")
+    else:
+        valid_units = (isinstance(units, list) and len(units) == 2
+                       and all(_matches(_GIT_ID, oid) for oid in [plan["expected_tree"], *units])
+                       and units[0] != units[1] and plan["base"] not in units
+                       and result["tree"] == plan["expected_tree"])
     sources = plan["sources"]
-    if (not isinstance(units, list) or len(units) != 2
-            or not all(_matches(_GIT_ID, oid) for oid in [plan["base"], plan["expected_tree"], *units])
-            or len({plan["base"], *units}) != 3 or result["tree"] != plan["expected_tree"]
+    if (not valid_units or not _matches(_GIT_ID, plan["base"])
             or not _matches(r"[a-z0-9][a-z0-9-]{0,79}", plan["task_id"])
             or not all(_matches(_SHA256, plan[key]) for key in pins)
             or not all(_matches(_SHA256, result[key]) for key in ("checkpoint_sha256", "patch_sha256"))
@@ -329,12 +345,12 @@ def _join_identity(plan, result):
             or not all(_matches(_SHA256, value) for value in sources.values())
             or not all(isinstance(plan[key], str) and plan[key].startswith("/") and plan[key].isprintable()
                        for key in ("root", "run"))):
-        raise ValueError("invalid commit join identity")
+        raise ValueError(f"invalid {kind} join identity")
     assignments = plan["assignments"]
     if (not isinstance(assignments, dict) or assignments.keys() != set(_SLOTS)
             or not all(isinstance(paths, list) and len(paths) == 1 and _join_path(paths[0])
                        for paths in assignments.values())):
-        raise ValueError("expected one literal file per commit assignment")
+        raise ValueError(f"expected one literal file per {kind} assignment")
     left, right = (assignments[slot][0] for slot in _SLOTS)
     if (left == right or left.startswith(right + "/") or right.startswith(left + "/")
             or not _join_path(plan["context_path"]) or plan["context_path"] in (left, right)):
@@ -342,9 +358,10 @@ def _join_identity(plan, result):
     return {left, right}
 
 
-def _join_tests(review_plan, changed):
+def _join_tests(review_plan, changed, *, generated=False):
+    kind = "generated" if generated else "commit"
     if not isinstance(review_plan, dict) or review_plan.keys() != {"tests", "affected", "review"}:
-        raise ValueError("invalid commit join review plan")
+        raise ValueError(f"invalid {kind} join review plan")
     tests, affected, review = (review_plan[key] for key in ("tests", "affected", "review"))
     if (not isinstance(tests, dict) or tests.keys() != {"selected", "unmapped", "full_suite"}
             or tests["unmapped"] != [] or tests["full_suite"] is not False
@@ -353,7 +370,7 @@ def _join_tests(review_plan, changed):
     for entries in (affected, tests["selected"]):
         if (not isinstance(entries, list) or len(entries) > 128 or not all(map(_join_path, entries))
                 or entries != sorted(set(entries))):
-            raise ValueError("invalid commit join review paths")
+            raise ValueError(f"invalid {kind} join review paths")
     pending = review["pending"]
     if (not isinstance(pending, list) or len(pending) > 128
             or not all(isinstance(owner, str) and 0 < len(owner) <= 128 and owner.isprintable()
@@ -361,32 +378,84 @@ def _join_tests(review_plan, changed):
             or not pending or not set(affected).issuperset(changed)
             or review["unmapped"] != [] or review["unassigned"] != []
             or not tests["selected"] or changed.intersection(tests["selected"])):
-        raise ValueError("inconsistent commit join review scope")
+        raise ValueError(f"inconsistent {kind} join review scope")
     return tests["selected"]
 
 
-def _join_workers(plan, files):
+def _git_blob_oid(data):
+    # This is the Git object format used in the full-index diff header.
+    return sha1(f"blob {len(data)}\0".encode() + data, usedforsecurity=False).hexdigest()
+
+
+def _verify_append_patch(path, source, content, patch):
+    """Verify an LF-only, single-hunk append to an ordinary Git text file."""
+    if not path.endswith(".py") or (source and not source.endswith(b"\n")) or b"\r" in content:
+        raise ValueError("unsupported generated join source format")
+    source_lines = source.split(b"\n")[:-1]
+    context = source_lines[-3:]
+    additions = content[len(source):].split(b"\n")[:-1]
+    start = len(source_lines) - len(context) + 1
+
+    def line_range(first, count):
+        return str(first) if count == 1 else f"{first},{count}"
+
+    old_range = line_range(start if context else 0, len(context))
+    new_range = line_range(start, len(context) + len(additions))
+    header = (f"diff --git a/{path} b/{path}\n"
+              f"index {_git_blob_oid(source)}..{_git_blob_oid(content)} 100644\n"
+              f"--- a/{path}\n+++ b/{path}\n@@ -{old_range} +{new_range} @@\n").encode()
+    body = (b"".join(b" " + line + b"\n" for line in context)
+            + b"".join(b"+" + line + b"\n" for line in additions))
+    if patch != header + body:
+        raise ValueError("patch differs from the canonical generated append")
+
+
+def _join_generation(read, join_plan, plan_sha256):
+    outcome = verify_outcome(read, plan_sha256=plan_sha256, batch_sha256=join_plan["generation_batch_sha256"])
+    plan = _json(_evidence(read, "plan", limit=2**20, digest=plan_sha256), "generation plan")
+    if plan["budget"].get("output_repair") != join_plan.get("output_repair"):
+        raise ValueError("generation and join repair budgets differ")
+    edits = {}
+    for slot, arm in _arms(plan).items():
+        if (any(arm[key] != join_plan[key] for key in ("task_id", "base", "brief_sha256", "preview_sha256"))
+                or [arm["path"]] != join_plan["assignments"][slot]):
+            raise ValueError("generation and join assignments differ")
+        output = _evidence(read, f"generation/{slot}/generation.stdout", limit=16384,
+                           digest=outcome["workers"][slot]["output_sha256"])
+        edits[slot] = (arm["source"].encode(), _worker_edit(arm, output))
+    return outcome, edits
+
+
+def _join_workers(plan, files, *, edits=None):
     batch = _json(files["build-batch.json"], "build batch")
     if (not isinstance(batch, dict) or batch.keys() != {"jobs", "wall_seconds", "workers"}
             or type(batch["workers"]) is not int or batch["workers"] != 2
             or not isinstance(batch["jobs"], dict) or batch["jobs"].keys() != set(_SLOTS)):
         raise ValueError("expected an original two-worker build batch")
     jobs, workers = batch["jobs"], {}
-    for slot, commit in zip(_SLOTS, plan["units"]):
+    for i, slot in enumerate(_SLOTS):
         job = jobs[slot]
         path, = plan["assignments"][slot]
         patch = files[f"{slot}.patch"]
         pin = sha256(patch).hexdigest()
+        if edits is None:
+            identity = dict(commit=plan["units"][i])
+        else:
+            source, content = edits[slot]
+            identity = dict(content_sha256=sha256(content).hexdigest())
         if (not isinstance(job, dict) or job.keys() != {"status", "value", "started_ns", "finished_ns"}
-                or job["status"] != "ok" or job["value"] != dict(commit=commit, paths=[path], sha256=pin)):
+                or job["status"] != "ok" or job["value"] != dict(**identity, paths=[path], sha256=pin)):
             raise ValueError(f"{slot} build receipt differs from its assignment or patch")
         start, finish = job["started_ns"], job["finished_ns"]
         if type(start) is not int or type(finish) is not int or not 0 <= start < finish <= 2**63 - 1:
             raise ValueError(f"invalid {slot} build timing")
-        header = f"diff --git a/{path} b/{path}\n".encode()
-        if not patch.startswith(header) or b"\ndiff --git " in patch or len(patch) == len(header):
-            raise ValueError(f"expected a one-file {slot} patch for its assigned path")
-        workers[slot] = dict(commit=commit, path=path, patch_sha256=pin, duration_ns=finish - start)
+        if edits is None:
+            header = f"diff --git a/{path} b/{path}\n".encode()
+            if not patch.startswith(header) or b"\ndiff --git " in patch or len(patch) == len(header):
+                raise ValueError(f"expected a one-file {slot} patch for its assigned path")
+        else:
+            _verify_append_patch(path, source, content, patch)
+        workers[slot] = dict(**identity, path=path, patch_sha256=pin, duration_ns=finish - start)
     wall = batch["wall_seconds"]
     span = max(job["finished_ns"] for job in jobs.values()) - min(job["started_ns"] for job in jobs.values())
     if not _seconds(wall) or span / 1e9 > wall + _ROUNDING_SECONDS:
@@ -394,35 +463,46 @@ def _join_workers(plan, files):
     return workers
 
 
-def verify_join(read: Callable[[str], bytes], *, result_sha256: str) -> dict:
+def verify_join(read: Callable[[str], bytes], *, result_sha256: str,
+                generation_plan_sha256: str | None = None) -> dict:
     """Verify the simple planner join through a caller-confined run reader.
 
+    For generated joins the additional pin selects the original parent run,
+    with the join in its fixed subdirectory. Both outputs are checked as data.
     The pin binds receipt contents. Git objects and context contents are outside
     this snapshot, so the matching tree and selection are retained claims.
     """
     if not _matches(_SHA256, result_sha256):
         raise ValueError("expected a SHA-256 join result pin")
-    result = _json(_evidence(read, "result.json", limit=2**20, digest=result_sha256), "join result")
+    generated = generation_plan_sha256 is not None
+    if generated and not _matches(_SHA256, generation_plan_sha256):
+        raise ValueError("expected a SHA-256 generation plan pin")
+    join_read = (lambda name: read("join/" + name)) if generated else read
+    result = _json(_evidence(join_read, "result.json", limit=2**20, digest=result_sha256), "join result")
     names = ("plan.json", "build.started", "build-batch.json", "left.patch", "right.patch")
-    files = {name: _evidence(read, name) for name in names}
+    files = {name: _evidence(join_read, name) for name in names}
     plan = _json(files["plan.json"], "join plan")
-    changed = _join_identity(plan, result)
+    changed = _join_identity(plan, result, generated=generated)
     reserved = b"reserved once\n"
     if (files["plan.json"] != (json.dumps(plan, indent=2, sort_keys=True) + "\n").encode()
-            or files["build.started"] != reserved or _evidence(read, "join.started") != reserved):
+            or files["build.started"] != reserved or _evidence(join_read, "join.started") != reserved):
         raise ValueError("invalid join plan encoding or phase reservation")
     # Match the planner checkpoint's canonical file digest map, including its spaces.
     pins = {name: sha256(raw).hexdigest() for name, raw in files.items()}
     checkpoint = sha256(json.dumps(pins, sort_keys=True).encode()).hexdigest()
     if checkpoint != result["checkpoint_sha256"]:
         raise ValueError("join checkpoint digest mismatch")
-    workers = _join_workers(plan, files)
-    patch = _evidence(read, "joined.patch", limit=2 * 65536, digest=result["patch_sha256"])
+    generation, edits = _join_generation(read, plan, generation_plan_sha256) if generated else (None, None)
+    workers = _join_workers(plan, files, edits=edits)
+    patch = _evidence(join_read, "joined.patch", limit=2 * 65536, digest=result["patch_sha256"])
     if patch != files["left.patch"] + files["right.patch"]:
         raise ValueError("joined patch differs from the ordered worker patches")
-    selected = _join_tests(result["review_plan"], changed)
-    return dict(kind="commit_join", plan_sha256=pins["plan.json"], task_id=plan["task_id"],
-                base=plan["base"], tree=result["tree"], checkpoint_sha256=checkpoint,
-                patch_sha256=result["patch_sha256"], workers=workers, selected_tests=selected,
-                tests_executed=False, candidate_executed=False, state="review_required",
-                live_dispatch_authorized=False)
+    selected = _join_tests(result["review_plan"], changed, generated=generated)
+    outcome = dict(kind="generated_join" if generated else "commit_join",
+                   plan_sha256=pins["plan.json"], task_id=plan["task_id"], base=plan["base"],
+                   tree=result["tree"], checkpoint_sha256=checkpoint, patch_sha256=result["patch_sha256"],
+                   workers=workers, selected_tests=selected, tests_executed=False,
+                   candidate_executed=False, state="review_required", live_dispatch_authorized=False)
+    if generated:
+        outcome["generation"] = generation
+    return outcome
