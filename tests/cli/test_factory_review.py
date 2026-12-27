@@ -6,7 +6,7 @@ import pytest
 
 from hermes_cli import factory_review
 from tests.cli.test_factory_budget import NOW, receipt
-from tests.cli.test_factory_outcome import _BATCH, _IMAGE, _digest, _encode, _fixture
+from tests.cli.test_factory_outcome import _BATCH, _IMAGE, _INITIAL, _digest, _encode, _fixture
 
 
 FIRST = "test_example.ExampleTests.test_first"
@@ -61,11 +61,51 @@ def _local_inspections(files, scenario):
             files[path] = _encode([inspected])
 
 
+def _worker_apps(files):
+    initial_batch = json.loads(files[_INITIAL])
+    batch = json.loads(files[_BATCH])
+    sources = {}
+    apps = {}
+    for arm in json.loads(files["plan"])["arms"]:
+        slot, name = arm["slot"], arm["path"]
+        directory = f"generation/{slot}"
+        sources[name] = arm["source"].encode()
+        output = files[f"{directory}/generation.stdout"]
+        apps[name] = sources[name] + b"\n\n" + output
+        if slot == "right":
+            # Preserve the producer's fenced response and runtime suffix in the evidence.
+            output = b"```python\n" + output + b"```\n [end of text]\n\n\n"
+            files[f"{directory}/generation.stdout"] = output
+            worker = json.loads(files[f"{directory}/result.json"])
+            worker["output_sha256"] = _digest(output)
+            files[f"{directory}/result.json"] = _encode(worker)
+            initial_batch["jobs"][slot]["value"] = worker
+            batch["jobs"][slot]["value"] = worker
+    files[_INITIAL] = _encode(initial_batch)
+    batch["initial_sha256"] = _digest(files[_INITIAL])
+    files[_BATCH] = _encode(batch)
+    return sources, apps
+
+
 @pytest.fixture
 def command(tmp_path, request):
     files = _fixture()
-    if hasattr(request, "param"):
-        _local_inspections(files, request.param)
+    scenario = getattr(request, "param", "")
+    if scenario:
+        _local_inspections(files, scenario)
+    unchanged_suite = b"# synthetic frozen suite\n"
+    apps = {"left.py": b"# original left\n", "right.py": b"# original right\n",
+            "test_example.py": unchanged_suite}
+    context = apps
+    if scenario.startswith("worker_files"):
+        context, apps = _worker_apps(files)
+        context["test_example.py"] = apps["test_example.py"] = unchanged_suite
+        for slot in ("left", "right"):
+            if scenario == f"worker_files_mismatch_{slot}":
+                apps[f"{slot}.py"] += b"# independent change\n"
+        corrected = {**apps, "left.py": apps["left.py"].replace(b"return 0", b"return 2")}
+    else:
+        corrected = {**apps, "left.py": b"# corrected left\n"}
     workers = {}
     for slot in ("left", "right"):
         inspected = json.loads(files[f"generation/{slot}/generation.after.json"])[0]
@@ -76,10 +116,6 @@ def command(tmp_path, request):
             **{name: inspected["State"][name] for name in ("StartedAt", "FinishedAt", "ExitCode")},
         )
     files["workers.json"] = _encode({"jobs": workers})
-    unchanged_suite = b"# synthetic frozen suite\n"
-    apps = {"left.py": b"# original left\n", "right.py": b"# original right\n",
-            "test_example.py": unchanged_suite}
-    corrected = {**apps, "left.py": b"# corrected left\n"}
     files.update({f"app/{name}": content for name, content in apps.items()})
     files.update({f"correction/app/{name}": content for name, content in corrected.items()})
     files.update({
@@ -96,7 +132,7 @@ def command(tmp_path, request):
     joined = dict(
         task_id="synthetic-task", base="b" * 40, brief_sha256="c" * 64,
         generation_batch_sha256=_digest(files[_BATCH]),
-        context_files_sha256={name: _digest(content) for name, content in apps.items()},
+        context_files_sha256={name: _digest(content) for name, content in context.items()},
         assignments={"left": ["left.py"], "right": ["right.py"]},
         review_plan={"tests": {"selected": ["test_example.py"], "full_suite": False, "unmapped": []}},
         patch_sha256=_digest(files["join/joined.patch"]), state="review_required",
@@ -275,6 +311,97 @@ def test_local_execution_requires_read_only_status_with_the_current_review_pin_a
     current = _run(command, "status", expect_sha256=prioritized["receipt_sha256"], **options)
     assert current["receipt_sha256"] == prioritized["receipt_sha256"]
     assert set(current["local_execution"]) == {"left", "right"}
+
+
+@pytest.mark.parametrize("command", ["worker_files"], indirect=True)
+def test_strict_worker_files_cover_both_workers_without_changing_the_receipt(command, tmp_path):
+    reviewed = _run(command, require_worker_files=True)
+    pin = reviewed["receipt_sha256"]
+    target, = command.state_dir.iterdir()
+    stored_review = target.read_bytes()
+    evidence = {
+        slot: {
+            "initial_sha256": _digest((command.run / f"app/{slot}.py").read_bytes()),
+            "corrected_sha256": _digest((command.run / f"correction/app/{slot}.py").read_bytes()),
+            "retained": slot == "right",
+        }
+        for slot in ("left", "right")
+    }
+    assert reviewed.pop("worker_files") == evidence
+    assert reviewed["comparison"]["changed_slot"] == "left"
+    assert reviewed["comparison"]["corrected_passed"] is True
+
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir(mode=0o700)
+    assert _run(command, state_dir=legacy_dir) == reviewed
+    legacy_receipt, = legacy_dir.iterdir()
+    assert legacy_receipt.read_bytes() == stored_review
+
+    status = _run(command, "status", expect_sha256=pin, require_worker_files=True,
+                  local_image_sha256=_IMAGE.removeprefix("sha256:"))
+    assert status.pop("worker_files") == evidence
+    assert set(status.pop("local_execution")) == {"left", "right"}
+    assert status == reviewed
+    assert target.read_bytes() == stored_review
+
+    with pytest.raises(ValueError):
+        _run(command, "prioritize", expect_sha256=pin, require_worker_files=True)
+    assert target.read_bytes() == stored_review
+    prioritized = _run(command, "prioritize", expect_sha256=pin)
+    prioritized_review = target.read_bytes()
+    with pytest.raises(ValueError):
+        _run(command, "rollback", expect_sha256=prioritized["receipt_sha256"], require_worker_files=True)
+    assert target.read_bytes() == prioritized_review
+
+
+@pytest.mark.parametrize(
+    "command", ["valid", "worker_files_mismatch_left", "worker_files_mismatch_right"], indirect=True,
+)
+def test_strict_worker_files_rejects_unrelated_initial_files_before_writing(command):
+    with pytest.raises(ValueError):
+        _run(command, require_worker_files=True)
+    assert not list(command.state_dir.iterdir())
+
+    legacy_review = _run(command)
+    assert legacy_review["comparison"]["corrected_passed"] is True
+    target, = command.state_dir.iterdir()
+    stored_review = target.read_bytes()
+    pin = legacy_review["receipt_sha256"]
+    with pytest.raises(ValueError):
+        _run(command, "status", expect_sha256=pin, require_worker_files=True)
+    assert target.read_bytes() == stored_review
+
+
+@pytest.mark.parametrize("command", ["worker_files"], indirect=True)
+def test_strict_worker_files_refuses_capacity_holds(command, tmp_path):
+    previous_at = NOW - timedelta(minutes=10)
+    previous_quota = tmp_path / "blocking.json"
+    blocking = _encode(receipt(
+        sample=previous_at, account_id="test-account", five_hour=100, five_hour_reset=int(NOW.timestamp()) - 60,
+    ))
+    previous_quota.write_bytes(blocking)
+    hold = dict(now=previous_at, quota=previous_quota, quota_sha256=_digest(blocking))
+    with pytest.raises(ValueError):
+        _run(command, require_worker_files=True, **hold)
+    assert not list(command.state_dir.iterdir())
+
+    waiting = _run(command, **hold)
+    assert waiting["phase"] == "waiting_for_capacity"
+    target, = command.state_dir.iterdir()
+    waiting_review = target.read_bytes()
+    pin = waiting["receipt_sha256"]
+    with pytest.raises(ValueError):
+        _run(command, "status", expect_sha256=pin, require_worker_files=True)
+    assert target.read_bytes() == waiting_review
+
+    quota = tmp_path / "recovered.json"
+    recovered = _encode(receipt(account_id="test-account"))
+    quota.write_bytes(recovered)
+    resume = dict(quota=quota, quota_sha256=_digest(recovered), previous_quota=previous_quota, expect_sha256=pin)
+    with pytest.raises(ValueError):
+        _run(command, "resume", require_worker_files=True, **resume)
+    assert target.read_bytes() == waiting_review
+    assert _run(command, "resume", **resume)["phase"] == "review_required"
 
 
 def test_refuses_symlinked_ancestor_before_writing(command, tmp_path):
