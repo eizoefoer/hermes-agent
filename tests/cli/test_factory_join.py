@@ -1866,3 +1866,17 @@ def test_preview_rejects_invalid_first_pass_before_writes(staged_test_inputs, de
     with pytest.raises((ValueError, OSError)):
         _run(join, "preview", **options)
     assert _snapshot(join.run.parent) == before
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_first_preview_never_writes_into_evidence(staged_test_inputs, nested):
+    import shutil
+
+    join, options, _ = _passing_preview_evidence(staged_test_inputs)
+    source, _ = options["first_pass_evidence"]
+    target = source / "state" if nested else source
+    shutil.copytree(join.state_dir, target, dirs_exist_ok=True)
+    before = _snapshot(join.run.parent)
+    with pytest.raises(ValueError):
+        _run(join, "preview", state_dir=target, **options)
+    assert _snapshot(join.run.parent) == before
