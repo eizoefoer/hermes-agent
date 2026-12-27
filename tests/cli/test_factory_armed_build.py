@@ -9,6 +9,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
+from threading import local
 from unittest.mock import Mock
 
 import pytest
@@ -31,6 +32,27 @@ def directory():
     # The AF_UNIX pathname must fit even when the pytest state path is long.
     with tempfile.TemporaryDirectory(prefix="hfb-", dir="/tmp") as directory:
         yield Path(directory).resolve()
+
+
+@pytest.fixture
+def receiver_clock(monkeypatch):
+    clock = local()
+    wall_time = time.time
+    start = NOW.timestamp()
+
+    def initialize():
+        clock.now = start
+
+    def now():
+        return clock.now if hasattr(clock, "now") else wall_time()
+
+    def expire():
+        assert clock.now == start
+        clock.now = start + 5
+
+    monkeypatch.setattr(time, "time", now)
+    with ThreadPoolExecutor(1, initializer=initialize) as executor:
+        yield executor, Mock(side_effect=expire)
 
 
 def _serve(directory, frozen_build, build, *, gateway_pid=None, timeout=5, **options):
@@ -58,13 +80,14 @@ def _connect(client, directory):
 
 
 def _request_build(directory, operation, pin, status):
+    expected = b"" if status is None else f"{status} {pin}\n".encode("ascii")
     _wait_for_offer(directory, operation)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         _connect(client, directory)
         client.sendall(f"build {pin}\n".encode("ascii"))
         client.shutdown(socket.SHUT_WR)
         with client.makefile("rb") as response:
-            assert response.read() == f"{status} {pin}\n".encode("ascii")
+            assert response.read() == expected
 
 
 def test_one_offer(directory, frozen_build):
@@ -131,6 +154,95 @@ def test_expiry_before_eof(directory, frozen_build):
         assert operation.done()
     assert list(directory.iterdir()) == list(state.iterdir()) == []
     build.assert_not_called()
+
+
+def test_offer_expiring_during_withdrawal_leaves_no_reservation(
+    directory, frozen_build, monkeypatch, receiver_clock,
+):
+    state, _, _, pin = frozen_build
+    executor, expire = receiver_clock
+    unlink = os.unlink
+    offer_directory = directory.stat()
+
+    def expire_after_unlink(name, *, dir_fd=None):
+        unlink(name, dir_fd=dir_fd)
+        if name == "offer" and dir_fd is not None and os.path.samestat(os.fstat(dir_fd), offer_directory):
+            assert list(state.iterdir()) == []
+            expire()
+
+    monkeypatch.setattr(os, "unlink", expire_after_unlink)
+    build = Mock()
+    operation = executor.submit(_serve, directory, frozen_build, build)
+    _request_build(directory, operation, pin, None)
+    with pytest.raises(TimeoutError, match="build admission expired"):
+        operation.result(timeout=5)
+
+    expire.assert_called_once()
+    assert list(directory.iterdir()) == list(state.iterdir()) == []
+    build.assert_not_called()
+
+
+@pytest.mark.parametrize("five_hour", [20, 80], ids=["ready", "held"])
+def test_offer_expiring_during_receipt_sync_leaves_no_reservation(
+    directory, frozen_build, monkeypatch, receiver_clock, five_hour,
+):
+    state, brief, _, pin = frozen_build
+    executor, expire = receiver_clock
+    quota, quota_pin = pinned(receipt(account_id=ACCOUNT, five_hour=five_hour))
+    monkeypatch.setattr(private_preview, "_budget_now", lambda: NOW)
+    sync = os.fsync
+
+    def expire_after_receipt_sync(fd):
+        sync(fd)
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            receipt_file = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            if receipt_file.is_relative_to(state):
+                assert not (state / sha256(brief).hexdigest()).exists()
+                expire()
+
+    monkeypatch.setattr(os, "fsync", expire_after_receipt_sync)
+    build = Mock()
+    operation = executor.submit(
+        _serve, directory, frozen_build, build, quota=quota, quota_sha256=quota_pin,
+    )
+    _request_build(directory, operation, pin, None)
+    with pytest.raises(TimeoutError, match="build admission expired"):
+        operation.result(timeout=5)
+
+    expire.assert_called_once()
+    assert list(directory.iterdir()) == list(state.iterdir()) == []
+    build.assert_not_called()
+
+
+def test_offer_expiring_after_publication_preserves_acceptance(
+    directory, frozen_build, monkeypatch, receiver_clock,
+):
+    state, brief, _, pin = frozen_build
+    executor, expire = receiver_clock
+    capacity = state / sha256(brief).hexdigest() / "capacity.json"
+    quota, quota_pin = pinned(receipt(account_id=ACCOUNT))
+    monkeypatch.setattr(private_preview, "_budget_now", lambda: NOW)
+    state_directory = state.stat()
+    sync = os.fsync
+
+    def expire_after_parent_sync(fd):
+        sync(fd)
+        if os.path.samestat(os.fstat(fd), state_directory):
+            assert capacity.is_file()
+            expire()
+
+    monkeypatch.setattr(os, "fsync", expire_after_parent_sync)
+    build = Mock()
+    operation = executor.submit(
+        _serve, directory, frozen_build, build, quota=quota, quota_sha256=quota_pin,
+    )
+    _request_build(directory, operation, pin, "accepted")
+    assert operation.result(timeout=5) is True
+
+    expire.assert_called_once()
+    assert json.loads(capacity.read_bytes())["phase"] == "claimed"
+    assert list(directory.iterdir()) == []
+    build.assert_called_once_with(brief)
 
 
 def test_replaced_offer(directory, frozen_build):
