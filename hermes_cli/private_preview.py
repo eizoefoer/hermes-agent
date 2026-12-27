@@ -433,6 +433,7 @@ def _capacity_record(slot, brief_pin, plan_pin, budget, now):
 
 def _commit_planned_build(
     peer, state, brief, brief_pin, pin, build, quota, quota_sha256, *, admission_left=None,
+    join_hold=None,
 ):
     import socket
 
@@ -440,6 +441,8 @@ def _commit_planned_build(
     # for the owner. A duplicate cannot opt out of an existing reservation.
     now = _budget_now()
     budget = _build_budget(quota, quota_sha256, now)
+    if join_hold is not None and budget["decision"] == "hold":
+        budget["join_inputs_sha256"] = join_hold[0]
     accepted, receipt_pin = _reserve_planned_build(
         state, brief_pin, plan_pin=pin.decode("ascii"), budget=budget, now=now,
         admission_left=admission_left,
@@ -457,12 +460,17 @@ def _commit_planned_build(
         # must neither suppress the callback nor permit another attempt.
         if accepted:
             build(brief)
+        elif accepted is None and join_hold is not None:
+            # Give the operator the pin from the actual no-replace publication,
+            # even on a lost reply. Never derive it from a later file read.
+            join_hold[1](receipt_pin)
     return accepted, receipt_pin
 
 
 def resume_planned_build(
     state, *, brief: bytes, plan: bytes, plan_sha256: str, build, expect_sha256: str,
     previous_quota: bytes, quota: bytes, quota_sha256: str, _claim_open=None,
+    _join_inputs_sha256=None,
 ):
     """Continue a held offline reservation once. No new Telegram request.
 
@@ -496,6 +504,8 @@ def resume_planned_build(
         require(isinstance(saved.get("assessed_at"), str))
         then = datetime.fromisoformat(saved["assessed_at"])
         original = _build_budget(previous_quota, digest(previous_quota), then)
+        if _join_inputs_sha256 is not None:
+            original["join_inputs_sha256"] = _join_inputs_sha256
         require(raw == _encode(_capacity_record(slot, brief_pin, plan_sha256, original, then)))
         now = _budget_now()
         decision = assess_budget(
@@ -503,6 +513,8 @@ def resume_planned_build(
             previous=previous_quota, previous_sha256=original["receipt_sha256"],
         )
         require(decision["decision"] == "recovered" and then < now)
+        if _join_inputs_sha256 is not None:
+            decision["join_inputs_sha256"] = _join_inputs_sha256
         resumed = _capacity_record(slot, brief_pin, plan_sha256, dict(decision, receipt_sha256=quota_sha256), now)
         resumed["resumed_from"] = expect_sha256
         # Recheck after flushing, immediately before publishing the claim.
@@ -547,6 +559,7 @@ def serve_planned_build(
     directory, state, *, gateway_pid: int, brief: bytes, plan: bytes, plan_sha256: str,
     build, timeout: int = 300, quota: bytes | None = None, quota_sha256: str | None = None,
     recovery: Future[tuple[bytes, str]] | None = None,
+    _join_hold=None,
 ):
     """Offer one foreground admission to the operator-verified local gateway PID.
 
@@ -676,7 +689,7 @@ def serve_planned_build(
             withdraw.close()
             accepted, hold_pin = _commit_planned_build(
                 peer, state, brief, brief_pin, pin, build, quota, quota_sha256,
-                admission_left=admission_left,
+                admission_left=admission_left, join_hold=_join_hold,
             )
 
     if accepted is not None or recovery is None:
@@ -733,6 +746,7 @@ def serve_planned_join(
     local_image_sha256: str | None = None, inspect_local=None,
     timeout: int = 300, quota: bytes | None = None, quota_sha256: str | None = None,
     recovery: Future[tuple[bytes, str]] | None = None,
+    on_hold=None,
 ):
     """Offer one approved pair, join once and retain its private review.
 
@@ -749,7 +763,50 @@ def serve_planned_join(
     Return False for a duplicate, None for a capacity hold, or the persisted
     review. A gateway acknowledgement means reservation only. Even a failed
     worker consumes it. No candidate or selected test is executed here.
+
+    To resume in a later process instead of waiting on a future, provide
+    on_hold(pin). Save that independent digest with the operator's trusted
+    inputs. Only a new hold invokes it. No approval comes from the digest.
     """
+    if on_hold is not None and (not callable(on_hold) or quota is None or recovery is not None):
+        raise ValueError("expected a budgeted offer and one recovery mode")
+
+    def offer(build, binding):
+        return serve_planned_build(
+            directory, state, gateway_pid=gateway_pid, brief=brief, plan=plan, plan_sha256=plan_sha256,
+            build=build, timeout=timeout, quota=quota, quota_sha256=quota_sha256, recovery=recovery,
+            _join_hold=(binding, on_hold) if on_hold is not None else None,
+        )
+
+    return _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context_sha256,
+                         factory, local_image_sha256, inspect_local, offer)
+
+
+def resume_planned_join(
+    state, *, brief: bytes, plan: bytes, plan_sha256: str,
+    units: tuple[str, str] | None, expected_tree: str | None, context_sha256: str, factory,
+    expect_sha256: str, previous_quota: bytes, quota: bytes, quota_sha256: str,
+    local_image_sha256: str | None = None, inspect_local=None,
+):
+    """Resume one pre-dispatch join hold without another gateway request.
+
+    The operator must again authorize the trusted offline profile and supply
+    the original inputs, the on_hold pin and the two quota observations.
+    The claim is spent before dispatch, even if a subsequent worker fails.
+    """
+    def resume(build, binding):
+        return resume_planned_build(
+            state, brief=brief, plan=plan, plan_sha256=plan_sha256, build=build,
+            expect_sha256=expect_sha256, previous_quota=previous_quota, quota=quota,
+            quota_sha256=quota_sha256, _join_inputs_sha256=binding,
+        )
+
+    return _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context_sha256,
+                         factory, local_image_sha256, inspect_local, resume)
+
+
+def _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context_sha256,
+                  factory, local_image_sha256, inspect_local, admit):
     from types import SimpleNamespace
     from hermes_cli import factory_review
     from hermes_cli.factory_comparison import digest, document, require
@@ -859,10 +916,14 @@ def serve_planned_join(
         if generate:
             verdict["local_execution"] = execution
 
-    accepted = serve_planned_build(
-        directory, state, gateway_pid=gateway_pid, brief=brief, plan=plan, plan_sha256=plan_sha256,
-        build=join, timeout=timeout, quota=quota, quota_sha256=quota_sha256, recovery=recovery,
-    )
+    # The capacity record already binds the brief and the complete plan.
+    # Bind the remaining execution inputs so recovery cannot switch modes,
+    # substitute another unit or redirect the build to a different tree.
+    binding = digest(factory_review._encode(dict(
+        units=units, expected_tree=expected_tree, context_sha256=context_sha256,
+        local_image_sha256=local_image_sha256,
+    )))
+    accepted = admit(join, binding)
     if accepted:
         require(verdict is not None)
         return verdict
