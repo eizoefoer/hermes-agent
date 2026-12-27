@@ -57,27 +57,39 @@ def _read(path, limit=1 << 20, *, parent=None, private=False):
 
 
 def _observed_test(args, outcome, read):
-    """Bind a captured exit to the reviewed generated pair. Never trust or echo its streams."""
+    """Bind every selected test exit to the reviewed generated pair. Never trust or echo its streams."""
     import io
     import tarfile
 
-    require(outcome.get("kind") == "generated_join" and len(outcome["selected_tests"]) == 1)
-    path, = outcome["selected_tests"]
+    require(outcome.get("kind") == "generated_join")
+    selected = outcome["selected_tests"]
+    inputs = [(args.selected_test_file, args.selected_test_sha256)]
+    inputs.extend(getattr(args, "additional_selected_test", None) or [])
+    require(len(inputs) == len(selected))
     raw = _read(args.execution, limit=65536)
     require(digest(raw) == args.execution_sha256)
-    row = document(raw)
-    require(isinstance(row, dict) and row.keys() == {
-        "archive", "exit", "observed", "result", "state", "stderr", "test", "tree",
-    })
-    require(row["state"] == "review_required" and row["result"] == args.join_sha256
-            and row["tree"] == outcome["tree"] and type(row["exit"]) is int and 0 <= row["exit"] <= 255
-            and isinstance(row["observed"], str) and isinstance(row["stderr"], str))
-    test = _read(args.selected_test_file, limit=65536)
-    require(digest(test) == args.selected_test_sha256 == row["test"])
+    # The producer emits an object for one suite and an ordered array with
+    # explicit paths for larger selections. Neither format admits partial results.
+    multiple = len(selected) > 1
+    rows = document(raw) if multiple else [document(raw)]
+    require(isinstance(rows, list) and len(rows) == len(selected))
+    fields = {"archive", "exit", "observed", "result", "state", "stderr", "test", "tree"}
+    if multiple:
+        fields.add("path")
+    files = {}
+    tests = []
+    for path, (test_file, pin), row in zip(selected, inputs, rows, strict=True):
+        require(isinstance(row, dict) and row.keys() == fields and (not multiple or row["path"] == path))
+        require(row["state"] == "review_required" and row["result"] == args.join_sha256
+                and row["tree"] == outcome["tree"] and type(row["exit"]) is int and 0 <= row["exit"] <= 255
+                and isinstance(row["observed"], str) and isinstance(row["stderr"], str))
+        files[path] = _read(Path(test_file), limit=65536)
+        require(digest(files[path]) == pin == row["test"])
+        tests.append(dict(path=path, exit=row["exit"], verdict="pass" if row["exit"] == 0 else "fail",
+                          test_sha256=pin))
 
-    # Reconstruct the producer's selected source_tar in memory from the same
-    # cached bytes verified by collect(). No archive is opened or extracted.
-    files = {path: test}
+    # Reconstruct the entire selected source_tar in memory. Never extract or
+    # execute the supplied files, even for a failing capture.
     for arm in document(read("plan"))["arms"]:
         slot = arm["slot"]
         worker = outcome["workers"][slot]
@@ -85,7 +97,7 @@ def _observed_test(args, outcome, read):
                                reviewed_lesson=outcome.get("lesson"))
         require(digest(content) == worker["content_sha256"] and len(content) <= 65536)
         files[worker["path"]] = content
-    require(len(files) == 3)
+    require(len(files) == len(selected) + 2)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as archive:
         for name, data in sorted(files.items()):
@@ -93,10 +105,13 @@ def _observed_test(args, outcome, read):
             member.mode = 0o644
             member.size = len(data)
             archive.addfile(member, io.BytesIO(data))
-    require(digest(buf.getvalue()) == row["archive"])
-    return dict(path=path, exit=row["exit"], verdict="pass" if row["exit"] == 0 else "fail",
-                execution_sha256=args.execution_sha256, archive_sha256=row["archive"],
-                test_sha256=row["test"], origin="operator_supplied", ci_verified=False)
+    archive_pin = digest(buf.getvalue())
+    require(all(row["archive"] == archive_pin for row in rows))
+    observed = dict(execution_sha256=args.execution_sha256, archive_sha256=archive_pin,
+                    origin="operator_supplied", ci_verified=False)
+    if not multiple:
+        return dict(observed, **tests[0])
+    return dict(observed, tests=tests, verdict="fail" if any(test["exit"] for test in tests) else "pass")
 
 
 def _bind_inspections(read, outcome):
@@ -464,7 +479,8 @@ def run(args, *, now, expected_generation=None, admission=None):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         observation = [getattr(args, k, None) for k in
                        ("execution", "execution_sha256", "selected_test_file", "selected_test_sha256")]
-        observe = any(v is not None for v in observation)
+        extra_tests = getattr(args, "additional_selected_test", None)
+        observe = any(v is not None for v in observation) or extra_tests is not None
         if observe:
             require(args.action == "status" and all(v is not None for v in observation))
         generated_pin = getattr(args, "generated_review_sha256", None)
