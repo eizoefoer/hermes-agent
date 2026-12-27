@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+from pathlib import Path
 from shutil import copytree
 import socket
 import sys
@@ -1125,6 +1126,20 @@ def test_guided_join_priority_refuses_remaining_failure(guided_order, tmp_path):
     before = _snapshot(tmp_path)
     compared = _run(guided, "status", **options)
     assert compared["lesson_comparison"]["recommendation"] == "withhold"
+    with pytest.raises(ValueError):
+        _run(guided, "prioritize", **options)
+    assert _snapshot(tmp_path) == before
+
+
+def test_guided_join_priority_refuses_state_inside_control_run(guided_order, tmp_path):
+    guided, reviewed, proof = guided_order
+    options = dict(proof, expect_sha256=reviewed["receipt_sha256"])
+    compared = _run(guided, "status", **options)
+    assert compared["lesson_comparison"]["recommendation"] == "consider_for_review"
+
+    control_run = Path(proof["compare_control"][0])
+    guided.state_dir = guided.state_dir.rename(control_run / "guided-state")
+    before = _snapshot(tmp_path)
     with pytest.raises(ValueError):
         _run(guided, "prioritize", **options)
     assert _snapshot(tmp_path) == before
