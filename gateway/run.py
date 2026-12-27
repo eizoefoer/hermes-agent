@@ -7692,7 +7692,9 @@ class GatewayRunner:
         if preview:
             from gateway.factory_pilot import PracticeAlreadyReserved, admits_private_build, practice_brief
 
-            if not admits_private_build(event, owner_id=pilot.owner_id, authorized=not is_internal):
+            preview_result = getattr(pilot, "result", None)
+            if not admits_private_build(event, owner_id=pilot.owner_id, authorized=not is_internal,
+                                        result=preview_result is not None):
                 return None
             key = self._session_key_for_source(source)
             if (self._draining or key in self._running_agents
@@ -8382,12 +8384,15 @@ class GatewayRunner:
             if (self._draining or _quick_key in self._running_agents
                     or getattr(self, "_update_prompt_pending", {}).get(_quick_key)
                     or self._is_telegram_topic_root_lobby(source)
-                    or not admits_private_build(event, owner_id=pilot.owner_id, authorized=not is_internal)):
+                    or not admits_private_build(event, owner_id=pilot.owner_id, authorized=not is_internal,
+                                                result=preview_result is not None)):
                 return None
             # No Telegram text, credentials, or user data crosses this boundary.
             try:
-                return await pilot.submit_approved_brief(practice_brief())
+                return await pilot.submit_approved_brief(preview_result[0] if preview_result else practice_brief())
             except PracticeAlreadyReserved:
+                if preview_result:
+                    return "Preview already reserved. No new work started."
                 return "This practice run is already reserved. No new work started."
 
         if canonical == "new":
