@@ -274,7 +274,44 @@ def run_connected_preview(state, *, owner_id, reviewer):
         return outcome
 
 
-def _reserve_planned_build(state, brief_pin):
+def _publish_budget_slot(parent, brief_pin, plan_pin, budget, now):
+    """Install a complete reservation or leave the brief key untouched."""
+    import ctypes
+    import errno
+    import secrets
+    from hermes_cli.factory_review import _directory, _encode, _save
+
+    # POSIX rename can replace an empty directory. An empty slot can be a
+    # spent legacy reservation, even when its owner does not take a lock.
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if sys.platform != "linux" or rename is None:
+        raise OSError("budgeted reservations require Linux no-replace rename")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    temporary = ".capacity-" + secrets.token_hex(16)
+    os.mkdir(temporary, mode=0o700, dir_fd=parent)
+    with _directory(Path(temporary), parent=parent) as slot:
+        published = False
+        try:
+            record = _capacity_record(slot, brief_pin, plan_pin, budget, now)
+            _save(slot, Path("capacity.json"), None, _encode(record))
+            if rename(parent, os.fsencode(temporary), parent, brief_pin.encode("ascii"), 1):  # RENAME_NOREPLACE
+                error = ctypes.get_errno()
+                if error == errno.EEXIST:
+                    return False
+                raise OSError(error, os.strerror(error))
+            published = True
+            return True
+        finally:
+            if not published:
+                try:
+                    os.unlink("capacity.json", dir_fd=slot)
+                except FileNotFoundError:
+                    pass
+                os.rmdir(temporary, dir_fd=parent)
+
+
+def _reserve_planned_build(state, brief_pin, *, plan_pin, budget, now):
     state = Path(state)
     if not state.is_absolute() or state.resolve(strict=True) != state:
         raise ValueError("private delivery root required")
@@ -283,11 +320,14 @@ def _reserve_planned_build(state, brief_pin):
         info = os.fstat(fd)
         if not hasattr(os, "geteuid") or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError("private delivery root required")
-        try:
-            os.mkdir(brief_pin, mode=0o700, dir_fd=fd)
-            accepted = True
-        except FileExistsError:
-            accepted = False
+        if budget is not None:
+            accepted = _publish_budget_slot(fd, brief_pin, plan_pin, budget, now)
+        else:
+            try:
+                os.mkdir(brief_pin, mode=0o700, dir_fd=fd)
+                accepted = True
+            except FileExistsError:
+                accepted = False
         # A concurrent request may have just created an existing slot.
         os.fsync(fd)
         return accepted
@@ -385,17 +425,11 @@ def _commit_planned_build(peer, state, brief, brief_pin, pin, build, quota, quot
     # for the owner. A duplicate cannot opt out of an existing reservation.
     now = _budget_now()
     budget = _build_budget(quota, quota_sha256, now)
-    accepted = _reserve_planned_build(state, brief_pin)
+    accepted = _reserve_planned_build(state, brief_pin, plan_pin=pin.decode("ascii"), budget=budget, now=now)
     status = b"accepted" if accepted else b"reserved"
-    if accepted and budget is not None:
-        from hermes_cli.factory_review import _directory, _encode, _save
-
-        with _directory(Path(state) / brief_pin) as slot:
-            record = _capacity_record(slot, brief_pin, pin.decode("ascii"), budget, now)
-            _save(slot, Path("capacity.json"), None, _encode(record))
-        if record["phase"] == "waiting_for_capacity":
-            accepted = None
-            status = b"held"
+    if accepted and budget is not None and budget["decision"] == "hold":
+        accepted = None
+        status = b"held"
     try:
         peer.settimeout(5)
         peer.sendall(status + b" " + pin + b"\n")
@@ -470,7 +504,8 @@ def deliver_planned_build(
     only. This function closes the stream. The supervisor owns the callback's
     execution limits. For quota-bound work supply both an independently
     pinned Plus receipt and its SHA-256. The unmetered offline path needs
-    neither. Returns True for a build, False for a duplicate, or None for a
+    neither. Budgeted reservations require Linux no-replace rename.
+    Returns True for a build, False for a duplicate, or None for a
     durable hold. Only resume_planned_build can spend that hold.
     """
     import socket

@@ -2,18 +2,24 @@
 
 import json
 import socket
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from hashlib import sha256
 from shutil import copy2
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import Mock
 
 import pytest
 
-from hermes_cli import private_preview
+from hermes_cli import factory_review, private_preview
 from tests.cli.test_factory_budget import NOW, pinned, receipt
 from tests.gateway.test_factory_owner_build import frozen_build
+
+
+pytestmark = pytest.mark.skipif(
+    sys.platform != "linux", reason="quota-bound reservations require Linux renameat2",
+)
 
 
 ACCOUNT = "synthetic-plus-account"
@@ -87,6 +93,58 @@ def test_ready_capacity_allows_one_normal_build(build_inputs):
         True, f"accepted {inputs['plan_sha256']}\n".encode("ascii"),
     )
     assert _deliver(state, **inputs) == (False, f"reserved {inputs['plan_sha256']}\n".encode("ascii"))
+    inputs["build"].assert_called_once_with(inputs["brief"])
+
+
+def test_initial_hold_save_failure_leaves_the_reservation_available(build_inputs, monkeypatch):
+    state, inputs = build_inputs
+    plan_pin = inputs["plan_sha256"].encode("ascii")
+    quota, quota_sha256 = pinned(receipt(account_id=ACCOUNT, five_hour=80))
+    budget = dict(quota=quota, quota_sha256=quota_sha256)
+    save_failure = Mock(side_effect=OSError("synthetic hold save failure"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(factory_review, "_save", save_failure)
+        with pytest.raises(OSError, match="synthetic hold save failure"):
+            _deliver(state, **inputs, **budget)
+    save_failure.assert_called_once()
+    assert list(state.iterdir()) == []
+    inputs["build"].assert_not_called()
+
+    assert _deliver(state, **inputs, **budget) == (None, b"held " + plan_pin + b"\n")
+    assert _deliver(state, **inputs) == (False, b"reserved " + plan_pin + b"\n")
+    inputs["build"].assert_not_called()
+
+
+def test_quota_bound_admission_cannot_replace_an_empty_slot_won_by_another_request(
+    build_inputs, monkeypatch,
+):
+    state, inputs = build_inputs
+    plan_pin = inputs["plan_sha256"].encode("ascii")
+    slot = state / sha256(inputs["brief"]).hexdigest()
+    quota, quota_sha256 = pinned(receipt(account_id=ACCOUNT, five_hour=80))
+    saving, release = Event(), Event()
+    save = factory_review._save
+
+    def pause_save(*args):
+        saving.set()
+        assert release.wait(5), "The concurrent unbudgeted admission did not finish."
+        return save(*args)
+
+    monkeypatch.setattr(factory_review, "_save", pause_save)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        hold = executor.submit(_deliver, state, **inputs, quota=quota, quota_sha256=quota_sha256)
+        try:
+            assert saving.wait(5), "The quota-bound request did not start saving its hold."
+            assert _deliver(state, **inputs) == (True, b"accepted " + plan_pin + b"\n")
+            original = slot.stat()
+            assert list(slot.iterdir()) == []
+        finally:
+            release.set()
+        assert hold.result(timeout=5) == (False, b"reserved " + plan_pin + b"\n")
+
+    assert slot.stat().st_ino == original.st_ino
+    assert list(slot.iterdir()) == []
     inputs["build"].assert_called_once_with(inputs["brief"])
 
 
