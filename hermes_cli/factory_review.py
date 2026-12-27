@@ -151,8 +151,11 @@ def _initial_suite(evidence, bundle, outcome, read):
         require(patch == read("join/joined.patch") and refs["join/joined.patch"] == digest(patch))
         for slot in ("left", "right"):
             name = f"generation/{slot}/generation.stdout"
-            require(refs[name] == digest(read(name)))
+            require(refs[name] == digest(read(name)) == digest(_read(Path(name), parent=root)))
         require({key[4:]: value for key, value in refs.items() if key.startswith("app/")} == bundle["files"])
+        # Only the already validated bundle supplies relative application names.
+        for path, pin in bundle["files"].items():
+            require(digest(_read(Path("app") / path, limit=65536, parent=root)) == pin)
         frozen = _entries(checked("frozen.sha256"))
         selected = outcome["selected_tests"]
         for path in selected:
@@ -160,6 +163,10 @@ def _initial_suite(evidence, bundle, outcome, read):
         log = checked("initial-tests.log")
         code = checked("initial-tests.exit")
     cases, failed, failures = _transcript(log, code, selected)
+    if not failures:
+        # Success has one row per method, no detail section and a four-line footer.
+        # A second result or error after a blank line must never project as a pass.
+        require(log.decode("utf-8").splitlines()[len(cases):-4] in ([], [""]))
     tests = []
     for path in selected:
         prefix = path.removesuffix(".py") + "."

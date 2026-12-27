@@ -11482,7 +11482,8 @@ def _add_factory_arguments(factory_parser):
     staging.add_argument(
         "--test-evidence", nargs=2, metavar=("DIRECTORY", "MANIFEST_SHA256"),
         help="Status only. With the same stage-tests inputs and --test-bundle-sha256, match a retained "
-             "Factory initial unittest export and its verified-inputs.sha256 pin. No execution or approval.",
+             "Factory initial verbose unittest export (top-level modules, ok or assertion failures) "
+             "and its verified-inputs.sha256 pin. No execution or approval.",
     )
     observed = factory_parser.add_argument_group(
         "Operator observation for generated join status and paired review ordering",
