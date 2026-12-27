@@ -4,6 +4,7 @@ This reads the existing Factory corrected-run format. It never imports the
 submitted files, executes transcript content, or grants approval.
 """
 
+import ast
 from collections import Counter
 from hashlib import sha256
 import json
@@ -98,7 +99,25 @@ def _transcript(raw, exit_code, suites):
     return list(cases), list(failures), count
 
 
-def compare_correction(read, checked, outcome):
+def _worker_edit(arm, raw):
+    """Match the function-v1 producer's append rule without executing its output."""
+    require(arm.get("output_format") == "function-v1" and "reference" not in arm)
+    text = raw.removesuffix(b" [end of text]\n\n\n").decode()
+    if text.startswith("```"):
+        block = re.fullmatch(r"```python\r?\n(.*?\n)```[ \t\r\n]*", text, re.S)
+        if block is None:
+            raise ValueError("expected one Python block")
+        text = block[1]
+    try:
+        body = ast.parse(text).body
+    except (SyntaxError, RecursionError, OverflowError):
+        raise ValueError("invalid worker function") from None
+    require(len(body) == 1 and isinstance(body[0], ast.FunctionDef) and not body[0].decorator_list)
+    source = arm["source"]
+    return ((source + "\n\n" if source else "") + text + ("" if text.endswith("\n") else "\n")).encode()
+
+
+def compare_correction(read, checked, outcome, *, worker_files=None):
     """Bind both joins, the intact sibling, both source reviews and the frozen suites."""
     before = document(checked("joined.json"))
     after = document(checked("correction/joined.json"))
@@ -147,6 +166,17 @@ def compare_correction(read, checked, outcome):
     require(set(paths.values()) <= names and len(changed) == 1 and changed[0] in paths.values())
     for slot, worker in outcome["workers"].items():
         require(refs[f"generation/{slot}/generation.stdout"] == worker["output_sha256"])
+    if worker_files is not None:
+        # Both app snapshots and terminal outputs were checked above. Use the
+        # same cached bytes, including the original of the corrected file.
+        for arm in plan["arms"]:
+            slot, name = arm["slot"], arm["path"]
+            require(name not in suites)
+            initial = read("app/" + name)
+            require(_worker_edit(arm, read(f"generation/{slot}/generation.stdout")) == initial)
+            corrected = checked("correction/app/" + name)
+            worker_files[slot] = dict(initial_sha256=digest(initial), corrected_sha256=digest(corrected),
+                                      retained=initial == corrected)
     baseline, failed, failures = _transcript(
         checked("initial-tests.log"), checked("initial-tests.exit"), suites)
     final, remaining, final_failures = _transcript(checked("tests.log"), checked("tests.exit"), suites)

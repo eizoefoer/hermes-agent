@@ -51,7 +51,7 @@ def _read(path, limit=1 << 20, *, parent=None):
     return data
 
 
-def collect(args, root):
+def collect(args, root, *, worker_files=None):
     data = {}
 
     def read(name):
@@ -88,7 +88,7 @@ def collect(args, root):
             kind: digest(read(f"generation/{slot}/generation.{kind}.json"))
             for kind in ("inspect", "after")
         }
-    return outcome, lambda: compare_correction(read, checked, outcome)
+    return outcome, lambda: compare_correction(read, checked, outcome, worker_files=worker_files)
 
 
 def _build_lineage(args, inputs):
@@ -257,7 +257,10 @@ def run(args, *, now):
         info = os.fstat(fd)
         require(info.st_uid == get_effective_uid() and not info.st_mode & 0o077)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        outcome, compare = collect(args, inputs)
+        worker_files = {} if getattr(args, "require_worker_files", False) else None
+        if worker_files is not None:
+            require(args.action in {"review", "status"} and args.manifest_sha256 is not None)
+        outcome, compare = collect(args, inputs, worker_files=worker_files)
         lineage = _build_lineage(args, inputs)
         image_pin = getattr(args, "local_image_sha256", None)
         if image_pin is not None:
@@ -272,6 +275,10 @@ def run(args, *, now):
             old = document(raw)
             require(_encode(old) == raw and (args.expect_sha256 is None or digest(raw) == args.expect_sha256))
         result = _transition(args, now, outcome, compare, old)
+        if worker_files is not None:
+            # A budget hold defers comparison. Never save it as a checked pair.
+            require(result["comparison"] is not None and worker_files.keys() == {"left", "right"})
+            lineage["worker_files"] = worker_files
         if image_pin is not None:
             # Use the inspection hashes pinned by the verified review. Keep
             # these derived observations out of the immutable review bytes.
