@@ -1,4 +1,4 @@
-"""Local handoff for an independently pinned Factory correction or original commit join.
+"""Local handoff for an independently pinned Factory correction or first join.
 
 No live worker, candidate, shell, or provider is started here. The only writable
 object is the operator's private review file. Its pin protects transitions, not
@@ -51,6 +51,16 @@ def _read(path, limit=1 << 20, *, parent=None):
     return data
 
 
+def _bind_inspections(read, outcome):
+    # The operator export pins the IDs and timing, not every inspection field.
+    # Bind snapshot bytes at first observation for subsequent drift detection.
+    for slot, worker in outcome["workers"].items():
+        worker["observed_inspection_sha256"] = {
+            kind: digest(read(f"generation/{slot}/generation.{kind}.json"))
+            for kind in ("inspect", "after")
+        }
+
+
 def collect(args, root, *, worker_files=None):
     data = {}
 
@@ -63,19 +73,30 @@ def collect(args, root, *, worker_files=None):
     # format from a missing or failed correction manifest.
     join_pin = getattr(args, "join_sha256", None)
     require((join_pin is None) != (args.manifest_sha256 is None))
+    generation_pin = getattr(args, "generation_plan_sha256", None)
+    require(generation_pin is None or join_pin is not None)
     if join_pin is not None:
         require(args.action in {"review", "status", "resume"})
-        require(set(os.listdir(root)) == {
+        files = {
             "plan.json", "build.started", "build-batch.json", "left.patch", "right.patch",
             "join.started", "joined.patch", "result.json",
-        })
-        return verify_join(read, result_sha256=join_pin), lambda: None
+        }
+        if generation_pin is None:
+            require(set(os.listdir(root)) == files)
+            return verify_join(read, result_sha256=join_pin), lambda: None
+        # A generation export has a separate join directory. Never open
+        # producer-reported paths or look for a later corrected application.
+        with _directory(Path("join"), parent=root) as join:
+            require(set(os.listdir(join)) == files)
+            for name in files:
+                data["join/" + name] = _read(Path(name), parent=join)
+        outcome = verify_join(read, result_sha256=join_pin, generation_plan_sha256=generation_pin)
+        _bind_inspections(read, outcome["generation"])
+        return outcome, lambda: None
 
     checked = checked_inputs(read, args.manifest_sha256)
     batch = document(checked("joined.json"))["generation_batch_sha256"]
     outcome = verify_outcome(read, plan_sha256=digest(checked("plan")), batch_sha256=batch)
-    # The operator export pins the IDs and timing, not every inspection field.
-    # Bind snapshot bytes at first observation for subsequent drift detection.
     observed = document(checked("workers.json"))["jobs"]
     require(observed.keys() == outcome["workers"].keys())
     for slot, worker in outcome["workers"].items():
@@ -84,17 +105,14 @@ def collect(args, root, *, worker_files=None):
         require(job["container"] == inspection["Id"] and all(
             job[key] == inspection["State"][key] for key in ("StartedAt", "FinishedAt", "ExitCode")
         ) and all(job[key] == worker[key] for key in ("image", "output_sha256", "seconds")))
-        worker["observed_inspection_sha256"] = {
-            kind: digest(read(f"generation/{slot}/generation.{kind}.json"))
-            for kind in ("inspect", "after")
-        }
+    _bind_inspections(read, outcome)
     return outcome, lambda: compare_correction(read, checked, outcome, worker_files=worker_files)
 
 
 def _build_lineage(args, inputs):
     """Match independently pinned historical inputs, without granting authority.
 
-    The join's plan.json describes commit extraction. The claim pins a different
+    The join's plan.json describes patch assembly. The claim pins a different
     plan containing the original worker assignments. Neither proves who executed
     those assignments or that the recorded quota is available now.
     """
@@ -105,11 +123,14 @@ def _build_lineage(args, inputs):
     require(all(supplied) and args.action == "status" and getattr(args, "join_sha256", None))
     # Recheck the pin on the bytes used here, even though verify_join already
     # verified the full checkpoint, ordered patches and review selection.
-    result = _read(Path("result.json"), parent=inputs)
+    generation_pin = getattr(args, "generation_plan_sha256", None)
+    name = "join/result.json" if generation_pin is not None else "result.json"
+    result = _read(Path(name), parent=inputs)
     require(digest(result) == args.join_sha256)
     joined = document(result)
     raw = _read(args.worker_plan, 512 * 1024)
     worker_pin = digest(raw)
+    require(generation_pin is None or worker_pin == generation_pin)
     plan = document(raw)
     arms = _arms(plan)
     # Use the producer's two fixed budgets with strict JSON number types.
@@ -264,7 +285,9 @@ def run(args, *, now):
         lineage = _build_lineage(args, inputs)
         image_pin = getattr(args, "local_image_sha256", None)
         if image_pin is not None:
-            require(args.action == "status" and args.manifest_sha256 is not None)
+            require(args.action == "status" and (
+                args.manifest_sha256 is not None or outcome.get("kind") == "generated_join"
+            ))
         name = Path(outcome["plan_sha256"] + ".json")
         try:
             raw = _read(name, parent=fd)
@@ -282,8 +305,11 @@ def run(args, *, now):
         if image_pin is not None:
             # Use the inspection hashes pinned by the verified review. Keep
             # these derived observations out of the immutable review bytes.
+            verified = result["outcome"]
+            if verified.get("kind") == "generated_join":
+                verified = verified["generation"]
             lineage["local_execution"] = verify_local_execution(
-                lambda name: _read(Path(name), parent=inputs), result["outcome"], image_pin,
+                lambda name: _read(Path(name), parent=inputs), verified, image_pin,
             )
         encoded = _encode(result)
         if result is not old:
