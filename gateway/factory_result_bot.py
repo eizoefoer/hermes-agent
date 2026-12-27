@@ -1,14 +1,17 @@
 """One-shot Telegram readback for a separately provisioned owner and bot."""
 
+from __future__ import annotations
+
 import asyncio
 import math
 from datetime import datetime, timezone
 from types import SimpleNamespace
-
-from telegram import Bot, LinkPreviewOptions, MessageEntity
-from telegram.error import TelegramError
+from typing import TYPE_CHECKING
 
 from gateway.factory_pilot import PracticeAlreadyReserved, ReviewChannel, admits_private_build
+
+if TYPE_CHECKING:
+    from telegram import Bot
 
 
 def _admits_message(message, owner_id: int, ready_at: datetime) -> bool:
@@ -27,7 +30,7 @@ def _admits_message(message, owner_id: int, ready_at: datetime) -> bool:
     ):
         return False
     if not any(
-        entity.type == MessageEntity.BOT_COMMAND
+        entity.type == "bot_command"
         and entity.offset == 0
         and entity.length == len("/factory_preview")
         for entity in message.entities
@@ -80,6 +83,9 @@ async def run(
         raise ValueError("An expected Telegram bot username is required.")
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("A finite positive timeout is required.")
+
+    from telegram import LinkPreviewOptions
+    from telegram.error import TelegramError
 
     admission = asyncio.timeout(timeout)
     try:
