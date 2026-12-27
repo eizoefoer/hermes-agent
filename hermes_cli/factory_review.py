@@ -15,7 +15,7 @@ from contextlib import contextmanager
 
 from hermes_cli.factory_budget import assess_budget
 from hermes_cli.factory_comparison import checked_inputs, compare_correction, digest, document, require
-from hermes_cli.factory_outcome import _SHA256, _arms, _matches, verify_join, verify_outcome
+from hermes_cli.factory_outcome import _SHA256, _arms, _matches, verify_join, verify_local_execution, verify_outcome
 
 
 @contextmanager
@@ -256,6 +256,9 @@ def run(args, *, now):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         outcome, compare = collect(args, inputs)
         lineage = _build_lineage(args, inputs)
+        image_pin = getattr(args, "local_image_sha256", None)
+        if image_pin is not None:
+            require(args.action == "status" and args.manifest_sha256 is not None)
         name = Path(outcome["plan_sha256"] + ".json")
         try:
             raw = _read(name, parent=fd)
@@ -266,6 +269,12 @@ def run(args, *, now):
             old = document(raw)
             require(_encode(old) == raw and (args.expect_sha256 is None or digest(raw) == args.expect_sha256))
         result = _transition(args, now, outcome, compare, old)
+        if image_pin is not None:
+            # Use the inspection hashes pinned by the verified review. Keep
+            # these derived observations out of the immutable review bytes.
+            lineage["local_execution"] = verify_local_execution(
+                lambda name: _read(Path(name), parent=inputs), result["outcome"], image_pin,
+            )
         encoded = _encode(result)
         if result is not old:
             _save(fd, name, raw, encoded)

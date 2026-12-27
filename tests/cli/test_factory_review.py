@@ -6,7 +6,7 @@ import pytest
 
 from hermes_cli import factory_review
 from tests.cli.test_factory_budget import NOW, receipt
-from tests.cli.test_factory_outcome import _BATCH, _digest, _encode, _fixture
+from tests.cli.test_factory_outcome import _BATCH, _IMAGE, _digest, _encode, _fixture
 
 
 FIRST = "test_example.ExampleTests.test_first"
@@ -24,9 +24,48 @@ def _transcript(*, failed):
     return "\n".join(lines).encode()
 
 
+def _local_inspections(files, scenario):
+    for slot in ("left", "right"):
+        if scenario == "one_worker" and slot == "right":
+            continue
+        directory = f"generation/{slot}"
+        prompt = files[f"{directory}/prompt.txt"].decode()
+        if scenario == "wrong_prompt" and slot == "left":
+            prompt = "A different synthetic prompt."
+        args = [
+            "-i", "PATH=/usr/bin:/bin", "HOME=/tmp",
+            "LD_LIBRARY_PATH=/opt/llama-b12552:/opt/debian/usr/lib/aarch64-linux-gnu",
+            "/opt/llama-b12552/llama-completion", "-m", "/opt/qwen-model.gguf",
+            "-p", prompt, "-n", "192", "-c", "2048", "-t", "2", "--temp", "0",
+            "--single-turn", "--no-display-prompt", "--simple-io",
+        ]
+        for kind in ("inspect", "after"):
+            path = f"{directory}/generation.{kind}.json"
+            inspected, = json.loads(files[path])
+            inspected.update(
+                Path="/usr/bin/env", Args=args, Mounts=[],
+                Config=dict(Image=_IMAGE, Entrypoint=["/usr/bin/env"], User="65534:65534", Cmd=args),
+                NetworkSettings=dict(Networks={"none": {}}),
+            )
+            inspected["HostConfig"].update(
+                ReadonlyRootfs=True, PidMode="", IpcMode="private", CapDrop=["ALL"],
+                CapAdd=None, Binds=None, Mounts=None, VolumesFrom=None, Devices=[], DeviceRequests=None,
+                Privileged=False, SecurityOpt=["no-new-privileges"], Memory=2**31,
+                NanoCpus=2_000_000_000, PidsLimit=32,
+                Tmpfs={"/tmp": "rw,nosuid,nodev,noexec,size=64m"},
+            )
+            if scenario == "host_mount" and slot == "right" and kind == "after":
+                inspected["Mounts"] = [
+                    dict(Type="bind", Source="/synthetic/shared", Destination="/shared", RW=False),
+                ]
+            files[path] = _encode([inspected])
+
+
 @pytest.fixture
-def command(tmp_path):
+def command(tmp_path, request):
     files = _fixture()
+    if hasattr(request, "param"):
+        _local_inspections(files, request.param)
     workers = {}
     for slot in ("left", "right"):
         inspected = json.loads(files[f"generation/{slot}/generation.after.json"])[0]
@@ -186,6 +225,56 @@ def test_inspection_drift_is_detected_even_for_unsealed_fields(command):
         _run(command, "status", expect_sha256=reviewed["receipt_sha256"])
     with pytest.raises(ValueError):
         _run(command)
+
+
+@pytest.mark.parametrize("command", ["valid"], indirect=True)
+def test_pinned_status_reports_local_execution_without_changing_the_review(command):
+    reviewed = _run(command)
+    target, = command.state_dir.iterdir()
+    stored_review = target.read_bytes()
+    pin = reviewed["receipt_sha256"]
+    status = _run(command, "status", expect_sha256=pin, local_image_sha256=_IMAGE.removeprefix("sha256:"))
+    legacy_status = _run(command, "status", expect_sha256=pin)
+    rendered = json.dumps(status)
+    execution = status.pop("local_execution")
+    assert status == legacy_status == reviewed
+    assert set(execution) == {"left", "right"}
+    assert target.read_bytes() == stored_review
+    for slot, worker in execution.items():
+        prompt = (command.run / f"generation/{slot}/prompt.txt").read_bytes()
+        assert worker["route"] == "offline_container"
+        assert worker["image"] == _IMAGE
+        assert worker["model_path"] == "/opt/qwen-model.gguf"
+        assert worker["prompt_sha256"] == _digest(prompt)
+        assert json.dumps(prompt.decode())[1:-1] not in rendered
+
+
+@pytest.mark.parametrize("command", ["wrong_prompt", "host_mount", "one_worker"], indirect=True)
+def test_pinned_status_rejects_inconsistent_worker_evidence(command):
+    reviewed = _run(command)
+    with pytest.raises(ValueError):
+        _run(command, "status", expect_sha256=reviewed["receipt_sha256"],
+             local_image_sha256=_IMAGE.removeprefix("sha256:"))
+
+
+@pytest.mark.parametrize("command", ["valid"], indirect=True)
+def test_local_execution_requires_read_only_status_with_the_current_review_pin_and_image(command):
+    reviewed = _run(command)
+    pin = reviewed["receipt_sha256"]
+    options = dict(local_image_sha256=_IMAGE.removeprefix("sha256:"))
+    with pytest.raises(ValueError):
+        _run(command, "status", **options)
+    with pytest.raises(ValueError):
+        _run(command, "status", expect_sha256=pin, local_image_sha256="f" * 64)
+    with pytest.raises(ValueError):
+        _run(command, "prioritize", expect_sha256=pin, **options)
+    assert _run(command, "status", expect_sha256=pin) == reviewed
+    prioritized = _run(command, "prioritize", expect_sha256=pin)
+    with pytest.raises(ValueError):
+        _run(command, "status", expect_sha256=pin, **options)
+    current = _run(command, "status", expect_sha256=prioritized["receipt_sha256"], **options)
+    assert current["receipt_sha256"] == prioritized["receipt_sha256"]
+    assert set(current["local_execution"]) == {"left", "right"}
 
 
 def test_refuses_symlinked_ancestor_before_writing(command, tmp_path):
