@@ -1,5 +1,5 @@
 from argparse import Namespace
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import timedelta
 import hashlib
 import io
@@ -217,8 +217,8 @@ def _build_lineage_inputs(join, *, decision="ready", mismatch=None):
     not hasattr(socket, "SO_PEERCRED") or not hasattr(os, "O_TMPFILE"),
     reason="requires Linux local peer credentials and anonymous files",
 )
-@pytest.mark.parametrize("unit_receipt", ["ok", "failed", "wrong-commit", "generated-repair", "unmapped"])
-def test_operator_join_only_reviews_both_frozen_units(directory, join, unit_receipt):
+@pytest.mark.parametrize("unit_receipt", ["ok", "held", "failed", "wrong-commit", "generated-repair", "unmapped"])
+def test_operator_join_only_reviews_both_frozen_units(directory, join, unit_receipt, monkeypatch):
     artifacts = {path.name: path.read_bytes() for path in join.run.iterdir()}
     brief = b'{"task_id":"synthetic"}'
     brief_pin = _digest(brief)
@@ -284,32 +284,94 @@ def test_operator_join_only_reviews_both_frozen_units(directory, join, unit_rece
             (run / name).write_bytes(artifacts[name])
         return artifacts["result.json"]
 
+    inputs = dict(brief=brief, plan=plan, plan_sha256=pin, units=units,
+                  expected_tree=joined_plan["expected_tree"],
+                  context_sha256=joined_plan["context_sha256"], factory=factory)
     with ThreadPoolExecutor(1) as executor:
-        def submit():
+        def submit(**options):
             return executor.submit(
                 private_preview.serve_planned_join, directory, join.state_dir,
-                gateway_pid=os.getpid(), brief=brief, plan=plan, plan_sha256=pin,
-                units=units, expected_tree=joined_plan["expected_tree"],
-                context_sha256=joined_plan["context_sha256"], factory=factory, timeout=5,
+                gateway_pid=os.getpid(), timeout=5, **inputs, **options,
             )
 
-        operation = submit()
-        if unit_receipt in ("generated-repair", "unmapped"):
-            with pytest.raises(ValueError):
-                operation.result(timeout=3)
-            assert not reservation.exists() and not list(directory.iterdir()) and not phases
-            return
-        _request_build(directory, operation, pin, "accepted")
-        if unit_receipt != "ok":
-            with pytest.raises(ValueError):
-                operation.result(timeout=5)
-            assert phases and phases[0] == "prepare"
-            assert not list(review.glob("*.json"))
-            return
+        if unit_receipt == "held":
+            now = NOW - timedelta(minutes=30)
+            reset = int((now + timedelta(minutes=1)).timestamp())
+            account = "synthetic-plus-account"
+            blocked = _json(receipt(sample=now, account_id=account, five_hour=100, five_hour_reset=reset))
+            monkeypatch.setattr(private_preview, "_budget_now", lambda: now)
+            pins = []
+            budget = dict(quota=blocked, quota_sha256=_digest(blocked))
+            for options in ({}, dict(budget, recovery=Future())):
+                with pytest.raises(ValueError):
+                    submit(on_hold=pins.append, **options).result(timeout=3)
+                assert not reservation.exists() and not list(directory.iterdir()) and not pins and not phases
 
-        verdict = operation.result(timeout=5)
+            operation = submit(**budget, on_hold=pins.append)
+            _request_build(directory, operation, pin, "held")
+            assert operation.result(timeout=5) is None
+            capacity = reservation / "capacity.json"
+            held = capacity.read_bytes()
+            assert pins == [_digest(held)]
+            assert json.loads(held)["phase"] == "waiting_for_capacity"
+            assert not phases and not list(directory.iterdir())
+            before_resume = _snapshot(reservation)
+
+            operation = submit()
+            _request_build(directory, operation, pin, "reserved")
+            assert operation.result(timeout=5) is False
+
+            fresh = _json(receipt(account_id=account))
+            recovery = dict(expect_sha256=pins[0], previous_quota=blocked,
+                            quota=fresh, quota_sha256=_digest(fresh))
+            now = NOW - timedelta(minutes=29, seconds=30)
+            no_rollover = _json(receipt(sample=now, account_id=account, five_hour_reset=reset))
+            with pytest.raises(ValueError):
+                private_preview.resume_planned_join(
+                    join.state_dir, **inputs,
+                    **dict(recovery, quota=no_rollover, quota_sha256=_digest(no_rollover)),
+                )
+
+            now = NOW
+            stale = _json(receipt(sample=NOW - timedelta(minutes=20), account_id=account))
+            for overrides in (dict(units=(units[0], "3" * 40)), dict(expected_tree="4" * 40),
+                              dict(quota=stale, quota_sha256=_digest(stale))):
+                with pytest.raises(ValueError):
+                    private_preview.resume_planned_join(
+                        join.state_dir, **{**inputs, **recovery, **overrides},
+                    )
+            with pytest.raises(ValueError):
+                private_preview.resume_planned_build(
+                    join.state_dir, brief=brief, plan=plan, plan_sha256=pin,
+                    build=lambda _: pytest.fail("generic build resumed a bound join hold"), **recovery,
+                )
+            assert not phases and _snapshot(reservation) == before_resume
+
+            verdict = private_preview.resume_planned_join(join.state_dir, **inputs, **recovery)
+            assert capacity.read_bytes() == held
+            after_resume = _snapshot(reservation)
+            with pytest.raises(ValueError):
+                private_preview.resume_planned_join(join.state_dir, **inputs, **recovery)
+            assert _snapshot(reservation) == after_resume
+        else:
+            operation = submit()
+            if unit_receipt in ("generated-repair", "unmapped"):
+                with pytest.raises(ValueError):
+                    operation.result(timeout=3)
+                assert not reservation.exists() and not list(directory.iterdir()) and not phases
+                return
+            _request_build(directory, operation, pin, "accepted")
+            if unit_receipt != "ok":
+                with pytest.raises(ValueError):
+                    operation.result(timeout=5)
+                assert phases and phases[0] == "prepare"
+                assert not list(review.glob("*.json"))
+                return
+            verdict = operation.result(timeout=5)
+
         assert verdict["phase"] == "review_required"
-        assert verdict["outcome"]["tests_executed"] is False
+        assert verdict["live_dispatch_authorized"] is False
+        assert verdict["outcome"]["candidate_executed"] is verdict["outcome"]["tests_executed"] is False
         assert tuple(verdict["outcome"]["workers"][slot]["commit"] for slot in ("left", "right")) == units
         receipt_path = review / f"{_digest(artifacts['plan.json'])}.json"
         assert _digest(receipt_path.read_bytes()) == verdict["receipt_sha256"]
