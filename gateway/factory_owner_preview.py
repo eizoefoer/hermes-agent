@@ -25,6 +25,14 @@ from .factory_result_bot import _RESERVED, _admits_message, _reply, _reserve_bui
 
 _LOG = logging.getLogger(__name__)
 _CAPACITY_HELD = "Private build held for capacity. No work started."
+_UNAVAILABLE = (
+    "No prepared build is available. This request started no work. "
+    "Send /factory_preview result for the last reviewed preview."
+)
+_UNCERTAIN = (
+    "A build may already be reserved. Do not retry. "
+    "Have the operator check the saved request."
+)
 
 
 def _private_bytes(path, *, mode=None):
@@ -55,12 +63,18 @@ async def _request_build(sent_at):
     """Connect only to the one local operator waiting for this gateway."""
     directory = Path(__file__).resolve().parents[2] / "factory-build"
     uid = getattr(os, "geteuid")()
-    info = directory.lstat()
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return "unavailable"
     if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
             or info.st_uid != uid or directory.resolve(strict=True) != directory):
         raise ValueError("Expected an operator-only directory.")
     offer = directory / "offer"
-    raw = _private_bytes(offer, mode=0o400)
+    try:
+        raw = _private_bytes(offer, mode=0o400)
+    except FileNotFoundError:
+        return "unavailable"
     match = re.fullmatch(
         rb"([0-9a-f]{64}) ([1-9][0-9]{0,9}) ([1-9][0-9]{0,9}) ([1-9][0-9]{0,11}) ([1-9][0-9]{0,11})\n",
         raw,
@@ -87,7 +101,11 @@ async def _request_build(sent_at):
         if (pid != operator or peer_uid != uid or not os.path.samestat(node, address.lstat())
                 or _private_bytes(offer, mode=0o400) != raw or time.time() >= expires):
             raise ValueError("Build operator changed.")
-        return await _reserve_build(channel, pin)
+        try:
+            return await _reserve_build(channel, pin)
+        except (OSError, RuntimeError):
+            # The operator may have committed before the acknowledgement was lost.
+            return "uncertain"
 
 
 def _direct_bot(source, owner, expected_bot):
@@ -151,7 +169,13 @@ def register(ctx):
                 return
             if action == "build":
                 status = await _request_build(sent_at)
-                if status == "held":
+                if status == "unavailable":
+                    await _reply(bot, owner, _UNAVAILABLE)
+                    _LOG.info("Factory owner no-offer notice confirmed")
+                elif status == "uncertain":
+                    await _reply(bot, owner, _UNCERTAIN)
+                    _LOG.info("Factory owner reservation uncertainty notice confirmed")
+                elif status == "held":
                     await _reply(bot, owner, _CAPACITY_HELD)
                     _LOG.info("Factory owner build capacity hold confirmed")
                 elif status == "accepted":
