@@ -74,11 +74,11 @@ if __name__ == '__main__':
     publish()
 
 
-def deliver_review(peer, state, assess):
+def deliver_review(peer, state, assess, *, guard=None):
     """Supervisor only. Consume the fixed delivery slot before starting the operator."""
     import socket
     try:
-        return _deliver_review(peer, state, assess)
+        return _deliver_review(peer, state, assess, guard)
     finally:
         # End the one-shot reply even if the supervisor retains the socket
         # while it records an operator failure. Preserve the original error.
@@ -88,9 +88,11 @@ def deliver_review(peer, state, assess):
             pass
 
 
-def _deliver_review(peer, state, assess):
+def _deliver_review(peer, state, assess, guard):
     brief = bytearray()
     while len(brief) <= 4096:
+        if guard is not None:
+            guard(wait=True)
         part = peer.recv(4097 - len(brief))
         if not part:
             break
@@ -101,6 +103,8 @@ def _deliver_review(peer, state, assess):
             or state.stat().st_mode & 0o077):
         raise ValueError("private delivery root required")
     receipt = b"02f6e7ca0e05a86ca2c9eca8d7d1f28da416f2fa717ef7d44dcc2d19c433054c"
+    if guard is not None:
+        guard(wait=False)
     try:
         (state / receipt.decode("ascii")).mkdir(mode=0o700)
     except FileExistsError:
@@ -121,7 +125,7 @@ def _deliver_review(peer, state, assess):
     return True
 
 
-def deliver_points(peer, state, reviewer=None, *, open_reviewer=None):
+def deliver_points(peer, state, reviewer=None, *, open_reviewer=None, guard=None):
     """Accept an isolated socket or a trusted nonblocking supervisor launcher.
 
     The launcher returns a connected local socket. Its supervisor owns process
@@ -174,4 +178,96 @@ def deliver_points(peer, state, reviewer=None, *, open_reviewer=None):
     if reviewer is None:
         return deliver_review(peer, state, assess)
     with reviewer:
-        return deliver_review(peer, state, assess)
+        return deliver_review(peer, state, assess, guard=guard)
+
+
+def _gateway_command(owner_id):
+    if type(owner_id) is not int or owner_id <= 0:
+        raise ValueError("trusted operator owner required")
+    return [sys.executable, "-IB", "-c",
+            "import sys; from hermes_cli.gateway import run_private_preview_gateway; "
+            "run_private_preview_gateway(owner_id=int(sys.argv[1]))", str(owner_id)]
+
+
+
+
+def _preflight(state, reviewer):
+    import socket
+    if (not hasattr(os, "geteuid") or not state.is_absolute() or state.resolve(strict=True) != state
+            or not state.is_dir() or state.stat().st_uid != os.geteuid()
+            or state.stat().st_mode & 0o077):
+        raise ValueError("private delivery root required")
+    if os.geteuid() == 0 or reviewer.family != socket.AF_UNIX or reviewer.type != socket.SOCK_STREAM:
+        raise PermissionError("private operator stream required")
+    reviewer.getpeername()
+    reviewer.set_inheritable(False)
+    reviewer.settimeout(5)
+    if reviewer.recv(1) != b'R':
+        raise RuntimeError("reviewer preflight failed")
+    _require_ready(reviewer)
+
+
+def _require_ready(reviewer):
+    import select
+    if select.select([reviewer], [], [], 0)[0]:
+        raise RuntimeError("reviewer closed or sent unexpected data")
+
+
+def _relay(peer, state, reviewer):
+    import select
+    import socket
+    import time
+
+    # Finish admission inside the isolated reviewer's 25-second idle window.
+    deadline = time.monotonic() + 15
+
+    def guard(*, wait):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("preview admission expired")
+        if wait:
+            ready, _, _ = select.select([peer, reviewer], [], [], remaining)
+            if not ready:
+                raise TimeoutError("preview admission expired")
+        _require_ready(reviewer)
+
+    guard(wait=True)
+    peer.settimeout(1)
+    if not peer.recv(1, socket.MSG_PEEK):
+        return None
+    return deliver_points(peer, state, reviewer=reviewer, guard=guard)
+
+
+def serve_connected_preview(state, *, gateway, reviewer):
+    """Trusted operator only. Consume two independently provisioned streams.
+
+    The isolated gateway owns owner admission. The installer owns both
+    processes and their lifetimes. Never accept descriptors from chat.
+    """
+    import socket
+    with gateway, reviewer:
+        if (gateway.family != socket.AF_UNIX or gateway.type != socket.SOCK_STREAM
+                or os.path.samestat(os.fstat(gateway.fileno()), os.fstat(reviewer.fileno()))):
+            raise PermissionError("distinct private gateway stream required")
+        gateway.getpeername()
+        gateway.set_inheritable(False)
+        _preflight(state, reviewer)
+        return _relay(gateway, state, reviewer)
+
+
+def run_connected_preview(state, *, owner_id, reviewer):
+    """Foreground launch. Leave ordinary gateway lifetime under operator control."""
+    import socket
+    import subprocess
+    command = _gateway_command(owner_id)
+    _preflight(state, reviewer)
+    client, peer = socket.socketpair()
+    with client, peer:
+        gateway = subprocess.Popen(command, stdin=client, close_fds=True)
+        client.close()
+        with gateway:
+            with peer, reviewer:
+                outcome = _relay(peer, state, reviewer)
+        if gateway.returncode:
+            raise RuntimeError("gateway failed")
+        return outcome
