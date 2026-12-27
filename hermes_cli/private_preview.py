@@ -193,11 +193,12 @@ def _gateway_command(owner_id):
 
 def _preflight(state, reviewer):
     import socket
-    if (not hasattr(os, "geteuid") or not state.is_absolute() or state.resolve(strict=True) != state
-            or not state.is_dir() or state.stat().st_uid != os.geteuid()
+    uid = os.geteuid() if hasattr(os, "geteuid") else None
+    if (uid is None or not state.is_absolute() or state.resolve(strict=True) != state
+            or not state.is_dir() or state.stat().st_uid != uid
             or state.stat().st_mode & 0o077):
         raise ValueError("private delivery root required")
-    if os.geteuid() == 0 or reviewer.family != socket.AF_UNIX or reviewer.type != socket.SOCK_STREAM:
+    if uid == 0 or reviewer.family != socket.AF_UNIX or reviewer.type != socket.SOCK_STREAM:
         raise PermissionError("private operator stream required")
     reviewer.getpeername()
     reviewer.set_inheritable(False)
