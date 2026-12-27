@@ -224,6 +224,17 @@ def _bind_inspections(read, outcome):
         }
 
 
+def _check_worker_jobs(read, checked, outcome):
+    observed = document(checked("workers.json"))["jobs"]
+    require(observed.keys() == outcome["workers"].keys())
+    for slot, worker in outcome["workers"].items():
+        inspection, = document(read(f"generation/{slot}/generation.after.json"))
+        job = observed[slot]
+        require(job["container"] == inspection["Id"] and all(
+            job[key] == inspection["State"][key] for key in ("StartedAt", "FinishedAt", "ExitCode")
+        ) and all(job[key] == worker[key] for key in ("image", "output_sha256", "seconds")))
+
+
 def collect(args, root, *, worker_files=None):
     data = {}
 
@@ -265,14 +276,7 @@ def collect(args, root, *, worker_files=None):
     checked = checked_inputs(read, args.manifest_sha256)
     batch = document(checked("joined.json"))["generation_batch_sha256"]
     outcome = verify_outcome(read, plan_sha256=digest(checked("plan")), batch_sha256=batch)
-    observed = document(checked("workers.json"))["jobs"]
-    require(observed.keys() == outcome["workers"].keys())
-    for slot, worker in outcome["workers"].items():
-        inspection, = document(read(f"generation/{slot}/generation.after.json"))
-        job = observed[slot]
-        require(job["container"] == inspection["Id"] and all(
-            job[key] == inspection["State"][key] for key in ("StartedAt", "FinishedAt", "ExitCode")
-        ) and all(job[key] == worker[key] for key in ("image", "output_sha256", "seconds")))
+    _check_worker_jobs(read, checked, outcome)
     _bind_inspections(read, outcome)
 
     def compare():
@@ -510,18 +514,63 @@ def _stage_once(state, name, data, *, existing=False):
 def _stage_preview(state, checked, comparison, page_pin, *, existing=False):
     """Stage the operator-pinned render without executing or publishing it."""
     require(comparison["corrected_passed"] is True and comparison["regressions"] == [])
-    require(checked("render.exit") == checked("browser.exit") == b"0\n")
+    return _save_capture(state, checked, page_pin, "browser", existing=existing)
+
+
+def _save_capture(state, checked, page_pin, browser, *, existing=False):
+    require(checked("render.exit") == checked(browser + ".exit") == b"0\n")
     page = checked("index.html")
     require(page.strip() and digest(page) == page_pin)
     # The approved browser export records the response body digest. A join's
     # preview_sha256 describes a source preview, not the rendered page.
-    captures = [line for line in checked("browser.log").splitlines() if b"Exact response SHA-256" in line]
+    captures = [line for line in checked(browser + ".log").splitlines() if b"Exact response SHA-256" in line]
     require(captures == [b"Synthetic owner received 200. Exact response SHA-256 " + page_pin.encode("ascii")])
     brief = document(checked("joined.json"))["brief_sha256"]
     require(_matches(_SHA256, brief))
     name = Path(brief + ".html")
     _stage_once(state, name, page, existing=existing)
     return dict(filename=name.name, brief_sha256=brief, sha256=page_pin, published=False)
+
+
+def _first_pass_preview(state, evidence, bundle, outcome, read, page_pin):
+    """Check the original passing export. Never substitute a corrected result."""
+    from hermes_cli.factory_comparison import _entries, _transcript
+
+    directory, pin = evidence
+    with _directory(Path(directory)) as root:
+        manifest = _read(Path("verified-inputs.sha256"), parent=root)
+        require(digest(manifest) == pin)
+        entries = _entries(manifest)
+        # This export predates the plan entry. Its single joined result identifies
+        # the label prefix. Never open a pathname supplied by the manifest.
+        labels = [k for k in entries if k == "joined.json" or k.endswith("/joined.json")]
+        require(len(labels) == 1)
+        prefix = labels[0].removesuffix("joined.json")
+        require(prefix + "initial-review.json" not in entries)
+
+        def checked(name):
+            data = _read(Path(name), parent=root)
+            require(digest(data) == entries[prefix + name])
+            return data
+
+        require(_encode(document(checked("joined.json"))) == _encode(document(read("join/result.json"))))
+        patch = checked("join/joined.patch")
+        require(patch == read("join/joined.patch"))
+        review = document(checked("source-review.json"))
+        require(review["verdict"] == "advisory_static_source_pass" and review.get("issues", []) == []
+                and review["approval_authority"] is False and review["live_dispatch_authorized"] is False
+                and review["patch_sha256"] == digest(patch) and review["app_sha256"] == bundle["files"])
+        renderer = review["renderer"]
+        require(entries[renderer["path"]] == renderer["sha256"])
+        _check_worker_jobs(read, checked, outcome["generation"])
+        app = prefix + "app/"
+        require({k[len(app):]: v for k, v in entries.items() if k.startswith(app)} == bundle["files"])
+        for name in bundle["files"]:
+            checked("app/" + name)
+        log = checked("tests.log")
+        cases, _, failures = _transcript(log, checked("tests.exit"), outcome["selected_tests"])
+        require(not failures and log.decode("utf-8").splitlines()[len(cases):-4] in ([], [""]))
+        return _save_capture(state, checked, page_pin, "browser2")
 
 
 def _follow_up(state, checked, brief, feedback, instructions):
@@ -696,10 +745,14 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
     staging = args.action == "stage-tests"
     evidence = getattr(args, "test_evidence", None)
     bundle_pin = getattr(args, "test_bundle_sha256", None)
-    require((evidence is None) == (bundle_pin is None))
+    first = getattr(args, "first_pass_evidence", None)
+    require((bundle_pin is not None) == (evidence is not None or first is not None))
+    if first is not None:
+        require(args.action == "preview" and evidence is None and not match and paired is None)
+        require(_matches(_SHA256, args.page_sha256) and getattr(args, "generated_review_sha256", None) is None)
     if evidence is not None:
         require(args.action == "status" and not match and paired is None)
-    if staging or evidence is not None:
+    if staging or bundle_pin is not None:
         # Reuse every status gate, including any existing held/resumed claim binding.
         from argparse import Namespace
 
@@ -719,7 +772,7 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
         observation = [getattr(args, k, None) for k in
                        ("execution", "execution_sha256", "selected_test_file", "selected_test_sha256")]
         extra_tests = getattr(args, "additional_selected_test", None)
-        observe = not staging and evidence is None and (any(v is not None for v in observation) or extra_tests is not None)
+        observe = not staging and bundle_pin is None and (any(v is not None for v in observation) or extra_tests is not None)
         if observe:
             require(args.action == "status" and all(v is not None for v in observation))
         generated_pin = getattr(args, "generated_review_sha256", None)
@@ -730,7 +783,7 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             require((getattr(args, option, None) is not None) == follow_up)
         if args.action == "preview" or follow_up:
             require(_matches(_SHA256, page_pin) and generated_pin is not None and image_pin is not None)
-        else:
+        elif first is None:
             require(page_pin is None)
         if generated_pin is not None:
             require(args.action in {"status", "preview", "follow-up"} and args.manifest_sha256 is not None)
@@ -783,14 +836,16 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             lineage["local_execution"] = verify_local_execution(
                 lambda name: _read(Path(name), parent=inputs), verified, image_pin,
             )
-        if staging or evidence is not None:
+        if staging or bundle_pin is not None:
             require(result["phase"] == "review_required" and result is old)
             data, details = _test_bundle(args, outcome, read)
             if not staging:
                 require(details["sha256"] == bundle_pin)
             _stage_once(fd, Path(details["filename"]), data, existing=not staging)
             lineage["test_bundle"] = details
-            if not staging:
+            if first is not None:
+                lineage["preview"] = _first_pass_preview(fd, first, details, outcome, read, page_pin)
+            elif evidence is not None:
                 lineage["observed_test"] = _initial_suite(evidence, details, outcome, read)
         if paired is not None:
             # Finish all matching under the guided lock, before the existing

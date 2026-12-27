@@ -11458,7 +11458,7 @@ def _add_factory_arguments(factory_parser):
     factory_parser.add_argument("--local-image-sha256", help="Match both CPU workers to a verified image digest (status, preview or follow-up)")
     factory_parser.add_argument(
         "--page-sha256",
-        help="Preview or follow-up. Independently reviewed HTML digest. Requires the correction manifest, current and "
+        help="Preview or follow-up. Independently reviewed HTML digest. For a correction, include the manifest, current and "
              "generated review pins and local image digest. Saves <brief digest>.html in the private state directory "
              "without opening it or publishing it.",
     )
@@ -11478,7 +11478,12 @@ def _add_factory_arguments(factory_parser):
     staging.add_argument("--source-preview", type=Path, help="Original check-context JSON bound to the join")
     staging.add_argument("--test-support", action="append", nargs=2, metavar=("NAME", "FILE"),
                          help="Repeat for each remaining path from the verified source preview and its local copy")
-    staging.add_argument("--test-bundle-sha256", help="Status only. Pin the existing stage-tests archive")
+    staging.add_argument("--test-bundle-sha256", help="Pin the existing stage-tests archive for status or first-pass preview")
+    staging.add_argument(
+        "--first-pass-evidence", nargs=2, metavar=("DIRECTORY", "MANIFEST_SHA256"),
+        help="Preview only. Supply the original passing export and its verified-inputs.sha256 pin, the same "
+             "stage-tests inputs, --test-bundle-sha256 and --page-sha256. Stage privately without publishing.",
+    )
     staging.add_argument(
         "--test-evidence", nargs=2, metavar=("DIRECTORY", "MANIFEST_SHA256"),
         help="Status only. With the same stage-tests inputs and --test-bundle-sha256, match a retained "
