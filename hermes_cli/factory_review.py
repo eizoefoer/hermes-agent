@@ -1,7 +1,7 @@
 """Local handoff for an independently pinned Factory correction or first join.
 
 No live worker, candidate, shell, or provider is started here. Writes are
-confined to private reviews and explicitly requested preview copies and follow-up briefs. Pins
+confined to private reviews and explicitly requested test bundles, previews and briefs. Pins
 protect transitions. The original export must come from a trusted source.
 """
 
@@ -15,7 +15,7 @@ from contextlib import contextmanager
 
 from hermes_cli.factory_budget import assess_budget
 from hermes_cli.factory_comparison import _worker_edit, checked_inputs, compare_correction, digest, document, require
-from hermes_cli.factory_outcome import _SHA256, _arms, _matches, verify_join, verify_local_execution, verify_outcome
+from hermes_cli.factory_outcome import _SHA256, _arms, _join_path, _matches, verify_join, verify_local_execution, verify_outcome
 
 
 @contextmanager
@@ -56,16 +56,79 @@ def _read(path, limit=1 << 20, *, parent=None, private=False):
     return data
 
 
-def _observed_test(args, outcome, read):
-    """Bind every selected test exit to the reviewed generated pair. Never trust or echo its streams."""
-    import io
-    import tarfile
-
+def _test_files(args, outcome, read):
+    """Recover the exact selected files without executing the original workers."""
     require(outcome.get("kind") == "generated_join")
     selected = outcome["selected_tests"]
     inputs = [(args.selected_test_file, args.selected_test_sha256)]
     inputs.extend(getattr(args, "additional_selected_test", None) or [])
     require(len(inputs) == len(selected))
+    files = {}
+    for path, (test_file, pin) in zip(selected, inputs, strict=True):
+        files[path] = _read(Path(test_file), limit=65536)
+        require(digest(files[path]) == pin)
+    for arm in document(read("plan"))["arms"]:
+        slot = arm["slot"]
+        worker = outcome["workers"][slot]
+        content = _worker_edit(arm, read(f"generation/{slot}/generation.stdout"),
+                               reviewed_lesson=outcome.get("lesson"))
+        require(digest(content) == worker["content_sha256"] and len(content) <= 65536)
+        files[worker["path"]] = content
+    require(len(files) == len(selected) + 2)
+    return files
+
+
+def _test_tar(files):
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as archive:
+        for name, data in sorted(files.items()):
+            member = tarfile.TarInfo(name)
+            member.mode = 0o644
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _test_bundle(args, outcome, read):
+    """Package an entire pinned context. Only the operator supplies filesystem paths."""
+    files = _test_files(args, outcome, read)
+    assembly = document(read("join/plan.json"))
+    raw = _read(args.source_preview)
+    require(digest(raw) == assembly["preview_sha256"])
+    preview = document(raw)
+    require(all(preview[key] == assembly[key] for key in (
+        "assignments", "task_id", "base", "brief_sha256", "context_path", "context_sha256",
+    )) and preview["review_plan"] == document(read("join/result.json"))["review_plan"])
+    pins = preview["file_sha256"]
+    require(isinstance(pins, dict) and len(pins) <= 256)
+    require(digest(json.dumps(pins, sort_keys=True).encode()) ==
+            preview["context_files_sha256"] == assembly["context_files_sha256"])
+    for arm in document(read("plan"))["arms"]:
+        require(pins[arm["path"]] == arm["source_sha256"])
+    for path in outcome["selected_tests"]:
+        require(pins[path] == digest(files[path]))
+    for name, source in getattr(args, "test_support", None) or ():
+        require(name in pins and name not in files and _join_path(name))
+        files[name] = _read(Path(source), limit=65536)
+        require(digest(files[name]) == pins[name])
+
+    # Reject missing helpers and file/directory collisions before staging.
+    require(files.keys() == pins.keys())
+    for name in files:
+        require(_join_path(name) and not any(str(parent) in files for parent in Path(name).parents))
+    archive = _test_tar(files)
+    require(len(archive) <= 1 << 20)
+    return archive, dict(filename=args.join_sha256 + ".tests.tar", sha256=digest(archive),
+                         files={name: digest(data) for name, data in files.items()})
+
+
+def _observed_test(args, outcome, read):
+    """Bind every selected test exit to the reviewed generated pair. Never trust or echo its streams."""
+    selected = outcome["selected_tests"]
+    files = _test_files(args, outcome, read)
     raw = _read(args.execution, limit=65536)
     require(digest(raw) == args.execution_sha256)
     # The producer emits an object for one suite and an ordered array with
@@ -76,36 +139,18 @@ def _observed_test(args, outcome, read):
     fields = {"archive", "exit", "observed", "result", "state", "stderr", "test", "tree"}
     if multiple:
         fields.add("path")
-    files = {}
     tests = []
-    for path, (test_file, pin), row in zip(selected, inputs, rows, strict=True):
+    for path, row in zip(selected, rows, strict=True):
         require(isinstance(row, dict) and row.keys() == fields and (not multiple or row["path"] == path))
         require(row["state"] == "review_required" and row["result"] == args.join_sha256
                 and row["tree"] == outcome["tree"] and type(row["exit"]) is int and 0 <= row["exit"] <= 255
                 and isinstance(row["observed"], str) and isinstance(row["stderr"], str))
-        files[path] = _read(Path(test_file), limit=65536)
-        require(digest(files[path]) == pin == row["test"])
+        pin = digest(files[path])
+        require(pin == row["test"])
         tests.append(dict(path=path, exit=row["exit"], verdict="pass" if row["exit"] == 0 else "fail",
                           test_sha256=pin))
 
-    # Reconstruct the entire selected source_tar in memory. Never extract or
-    # execute the supplied files, even for a failing capture.
-    for arm in document(read("plan"))["arms"]:
-        slot = arm["slot"]
-        worker = outcome["workers"][slot]
-        content = _worker_edit(arm, read(f"generation/{slot}/generation.stdout"),
-                               reviewed_lesson=outcome.get("lesson"))
-        require(digest(content) == worker["content_sha256"] and len(content) <= 65536)
-        files[worker["path"]] = content
-    require(len(files) == len(selected) + 2)
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as archive:
-        for name, data in sorted(files.items()):
-            member = tarfile.TarInfo(name)
-            member.mode = 0o644
-            member.size = len(data)
-            archive.addfile(member, io.BytesIO(data))
-    archive_pin = digest(buf.getvalue())
+    archive_pin = digest(_test_tar(files))
     require(all(row["archive"] == archive_pin for row in rows))
     observed = dict(execution_sha256=args.execution_sha256, archive_sha256=archive_pin,
                     origin="operator_supplied", ci_verified=False)
@@ -603,6 +648,17 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
     require((args.action == "resume") == (args.previous_quota is not None))
     require(args.action in ("review", "resume") or args.quota is None)
     require(args.action == "review" or args.expect_sha256)
+    staging = args.action == "stage-tests"
+    if staging:
+        # Reuse every status gate, including any existing held/resumed claim binding.
+        from argparse import Namespace
+
+        require(args.source_preview and args.local_image_sha256 and args.generation_plan_sha256
+                and args.join_sha256 and getattr(args, "execution", None) is None
+                and getattr(args, "execution_sha256", None) is None)
+        args = Namespace(**dict(vars(args), action="status"))
+    else:
+        require(getattr(args, "source_preview", None) is None and getattr(args, "test_support", None) is None)
     root = args.state_dir.absolute()
     source = args.run.absolute()
     require(not root.is_relative_to(source) and not source.is_relative_to(root))
@@ -613,7 +669,7 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
         observation = [getattr(args, k, None) for k in
                        ("execution", "execution_sha256", "selected_test_file", "selected_test_sha256")]
         extra_tests = getattr(args, "additional_selected_test", None)
-        observe = any(v is not None for v in observation) or extra_tests is not None
+        observe = not staging and (any(v is not None for v in observation) or extra_tests is not None)
         if observe:
             require(args.action == "status" and all(v is not None for v in observation))
         generated_pin = getattr(args, "generated_review_sha256", None)
@@ -677,6 +733,11 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             lineage["local_execution"] = verify_local_execution(
                 lambda name: _read(Path(name), parent=inputs), verified, image_pin,
             )
+        if staging:
+            require(result["phase"] == "review_required" and result is old)
+            data, details = _test_bundle(args, outcome, read)
+            _stage_once(fd, Path(details["filename"]), data)
+            lineage["test_bundle"] = details
         if paired is not None:
             # Finish all matching under the guided lock, before the existing
             # compare-and-replace. Never write to the control or source inputs.
