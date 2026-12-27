@@ -1,8 +1,21 @@
 """Owner-only admission and bounded brief. No execution or registration."""
 
 
+def is_preview_feedback(text) -> bool:
+    """A short change request for human review only, never a build command."""
+    import re
+
+    return isinstance(text, str) and (
+        text == "/factory_preview feedback" or (
+            re.fullmatch(r"/factory_preview feedback [A-Za-z][A-Za-z0-9 ,.'!?()-]{0,239}", text) is not None
+            and not text.endswith(" ")
+        )
+    )
+
+
 def admits_private_build(
-    event, *, owner_id: int | None, authorized: bool, result: bool = False, named_build: bool = False
+    event, *, owner_id: int | None, authorized: bool, result: bool = False, named_build: bool = False,
+    feedback: bool = False,
 ) -> bool:
     """Require normal gateway authorization AND a direct owner command.
 
@@ -11,11 +24,16 @@ def admits_private_build(
     """
     if authorized is not True or type(owner_id) is not int or owner_id <= 0:
         return False
-    if type(result) is not bool or type(named_build) is not bool or (result and named_build):
+    modes = (result, named_build, feedback)
+    if any(type(flag) is not bool for flag in modes) or sum(modes) > 1:
         return False
     command = "/factory_preview result" if result else "/factory_preview"
     if named_build:
         command = "/factory_preview build"
+    if feedback:
+        command = getattr(event, "text", None)
+        if not is_preview_feedback(command):
+            return False
     raw = getattr(event, "raw_message", None)
     sender = getattr(raw, "from_user", None)
     chat = getattr(raw, "chat", None)

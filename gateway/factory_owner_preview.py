@@ -8,19 +8,22 @@ result.json local and private. No Telegram credentials or new polling loop.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
+import secrets
 import socket
 import stat
 import struct
 import time
 import weakref
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .factory_pilot import matches_private_result
+from .factory_pilot import is_preview_feedback, matches_private_result
 from .factory_result_bot import _RESERVED, _admits_message, _reply, _reserve_build
 
 _LOG = logging.getLogger(__name__)
@@ -48,7 +51,7 @@ def _private_bytes(path, *, mode=None):
         return stream.read(1025)
 
 
-def _read_result():
+def _validated_result():
     record = json.loads(_private_bytes(Path(__file__).with_name("result.json")))
     if set(record) != {"owner_id", "bot_id", "brief_sha256", "url"}:
         raise ValueError("Unexpected receipt fields.")
@@ -56,7 +59,60 @@ def _read_result():
     if (type(owner) is not int or type(bot) is not int or min(owner, bot) <= 0 or bot == owner
             or not matches_private_result(bytes.fromhex(record["brief_sha256"]), record["url"])):
         raise ValueError("Unverified Factory destination.")
-    return owner, bot, record["url"]
+    return owner, bot, record["url"], bytes.fromhex(record["brief_sha256"]).hex()
+
+
+def _read_result():
+    return _validated_result()[:3]
+
+
+def _feedback_draft(binding, request):
+    """Keep one private, immutable request per reviewed brief. Never run it."""
+    owner, bot, destination, brief = _validated_result()
+    if (owner, bot, destination) != binding:
+        raise ValueError("Preview changed.")
+    home = Path(__file__).parent.resolve(strict=True).parents[1]
+    directory = home / "factory-feedback"
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        def private_dir(path, *, parent_fd=None):
+            fd = os.open(path, flags, dir_fd=parent_fd)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise ValueError("Expected a private directory.")
+            return fd
+
+        parent = private_dir(home)
+        try:
+            os.mkdir(directory.name, mode=0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
+        else:
+            os.fsync(parent)
+        fd = private_dir(directory.name, parent_fd=parent)
+        draft = dict(brief_sha256=brief, request=request, state="review_required", live_dispatch_authorized=False)
+        name = brief + ".json"
+        temp = ".draft-" + secrets.token_hex(16)
+        handle = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        try:
+            with os.fdopen(handle, "wb") as out:
+                out.write((json.dumps(draft, sort_keys=True) + "\n").encode())
+                out.flush()
+                os.fsync(out.fileno())
+            try:
+                os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            except FileExistsError:
+                # Never follow a link or replace an existing request.
+                prior = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if (not stat.S_ISREG(prior.st_mode) or prior.st_nlink != 1 or prior.st_uid != os.geteuid()
+                        or stat.S_IMODE(prior.st_mode) != 0o600):
+                    raise ValueError("Unsafe feedback destination.")
+                return False
+        finally:
+            os.unlink(temp, dir_fd=fd)
+        os.fsync(fd)
+        return True
 
 
 async def _request_build(sent_at):
@@ -132,20 +188,25 @@ def register(ctx):
         # update. Never override routing, send, or retain the message itself.
         nonlocal pending, last_id
         text = getattr(event, "text", None)
-        if text not in ("/factory_preview result", "/factory_preview build"):
+        feedback = is_preview_feedback(text)
+        if not feedback and text not in ("/factory_preview result", "/factory_preview build"):
             return
         try:
-            action = text.split(" ")[1]
+            args = text.partition(" ")[2]
+            action = args.partition(" ")[0]
             source, raw = event.source, event.raw_message
             bot = _direct_bot(source, owner, bot_id)
             if (bot is None or raw.get_bot() is not bot or raw.business_connection_id is not None
-                    or not _admits_message(raw, owner, ready, result=action == "result", named_build=action == "build")
+                    or text != raw.text
+                    or not _admits_message(raw, owner, ready, result=action == "result",
+                                           named_build=action == "build", feedback=feedback)
                     or event.internal is not False or event.message_type.value != "command"
                     or type(raw.message_id) is not int or raw.message_id <= last_id
                     or str(raw.message_id) != source.message_id or event.message_id != source.message_id):
                 return
             last_id = raw.message_id
-            pending = weakref.ref(source), time.monotonic() + 30, action, raw.date.timestamp()
+            pending = (weakref.ref(source), time.monotonic() + 30, action, raw.date.timestamp(),
+                       hashlib.sha256(args.encode()).digest())
         except (AttributeError, RuntimeError, TypeError, ValueError):
             return
 
@@ -154,10 +215,11 @@ def register(ctx):
         nonlocal pending
         if pending is None or source is None or pending[0]() is not source:
             return
-        _, expires, action, sent_at = pending
+        _, expires, action, sent_at, args_pin = pending
         pending = None
         try:
-            if (platform != "telegram" or args != action or time.monotonic() >= expires
+            if (platform != "telegram" or not isinstance(args, str) or time.monotonic() >= expires
+                    or hashlib.sha256(args.encode()).digest() != args_pin
                     or source.message_id != str(last_id)):
                 return
             bot = _direct_bot(source, owner, bot_id)
@@ -166,6 +228,18 @@ def register(ctx):
             # PTB logs complete API parameters and responses at debug level.
             if bot._LOGGER.isEnabledFor(logging.DEBUG):
                 _LOG.warning("Factory owner delivery disabled during transport debug logging")
+                return
+            if action == "feedback":
+                if args == "feedback":
+                    reply = ("Send /factory_preview feedback followed by one short change for this preview "
+                             "(up to 240 characters). Use plain English without secrets or personal details. "
+                             "Normal chat processing applies. The first request is saved for review. No build starts.")
+                elif _feedback_draft((owner, bot_id, destination), args.partition(" ")[2]):
+                    reply = "Change request saved for review. No build started."
+                else:
+                    reply = "A request already exists for this preview. Nothing was replaced."
+                await _reply(bot, owner, reply)
+                _LOG.info("Factory owner feedback reply confirmed")
                 return
             if action == "build":
                 status = await _request_build(sent_at)
@@ -193,7 +267,7 @@ def register(ctx):
     # A command received mid-turn must never steer or interrupt ordinary work.
     # Some busy dispatches bypass the observer and therefore return no result.
     if ctx.register_command(
-        "factory_preview", dispatch, description="Read a private result or request a prepared build",
+        "factory_preview", dispatch, description="Read a private result, leave feedback or request a prepared build",
         busy_policy="dispatch",
     ) is None:
         raise RuntimeError("Factory command unavailable.")

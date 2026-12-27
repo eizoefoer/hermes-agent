@@ -1,3 +1,3 @@
 name: factory-owner-preview
-version: 1.2.1
-description: Read a verified private result or request one operator-prepared build in the owner's direct chat.
+version: 1.3.0
+description: Read a private preview, request a prepared build or leave a change request for human review.

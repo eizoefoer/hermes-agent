@@ -17,7 +17,8 @@ if TYPE_CHECKING:
 
 
 def _admits_message(
-    message, owner_id: int, ready_at: datetime, *, result: bool = True, named_build: bool = False
+    message, owner_id: int, ready_at: datetime, *, result: bool = True, named_build: bool = False,
+    feedback: bool = False,
 ) -> bool:
     date = getattr(message, "date", None)
     # Telegram timestamps have whole-second precision. Skip the startup second too.
@@ -55,7 +56,7 @@ def _admits_message(
     )
     return admits_private_build(
         event, owner_id=owner_id, authorized=sender is not None and sender.id == owner_id,
-        result=result, named_build=named_build,
+        result=result, named_build=named_build, feedback=feedback,
     )
 
 
