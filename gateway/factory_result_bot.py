@@ -16,7 +16,9 @@ if TYPE_CHECKING:
     from telegram import Bot
 
 
-def _admits_message(message, owner_id: int, ready_at: datetime, *, result: bool = True) -> bool:
+def _admits_message(
+    message, owner_id: int, ready_at: datetime, *, result: bool = True, named_build: bool = False
+) -> bool:
     date = getattr(message, "date", None)
     # Telegram timestamps have whole-second precision. Skip the startup second too.
     if (
@@ -52,7 +54,8 @@ def _admits_message(message, owner_id: int, ready_at: datetime, *, result: bool 
         text=message.text,
     )
     return admits_private_build(
-        event, owner_id=owner_id, authorized=sender is not None and sender.id == owner_id, result=result
+        event, owner_id=owner_id, authorized=sender is not None and sender.id == owner_id,
+        result=result, named_build=named_build,
     )
 
 
@@ -165,25 +168,33 @@ async def run_approved_build(
         if not await _admit(bot, owner_id, expected_username, timeout, result=False):
             return False
 
-        channel.setblocking(False)
-        loop = asyncio.get_running_loop()
-        pin = plan_sha256.encode("ascii") + b"\n"
-        expected = b"accepted " + pin
-        response = bytearray()
-        try:
-            async with asyncio.timeout(10):
-                await loop.sock_sendall(channel, b"build " + pin)
-                channel.shutdown(socket.SHUT_WR)
-                while len(response) <= len(expected):
-                    part = await loop.sock_recv(channel, len(expected) + 1 - len(response))
-                    if not part:
-                        break
-                    response.extend(part)
-        except (OSError, TimeoutError):
-            raise RuntimeError("Build reservation unconfirmed. Do not retry.") from None
-        if response == b"reserved " + pin:
-            raise RuntimeError("Build already reserved.")
-        if response != expected:
-            raise RuntimeError("Build reservation unconfirmed. Do not retry.")
+        await _reserve_build(channel, plan_sha256)
 
-    return await _reply(bot, owner_id, "Private build reserved. Review required before publication.")
+    return await _reply(bot, owner_id, _RESERVED)
+
+
+_RESERVED = "Private build reserved. Review required before publication."
+
+
+async def _reserve_build(channel, plan_sha256):
+    """Spend an already admitted private stream. Never retry ambiguous delivery."""
+    channel.setblocking(False)
+    loop = asyncio.get_running_loop()
+    pin = plan_sha256.encode("ascii") + b"\n"
+    expected = b"accepted " + pin
+    response = bytearray()
+    try:
+        async with asyncio.timeout(10):
+            await loop.sock_sendall(channel, b"build " + pin)
+            channel.shutdown(socket.SHUT_WR)
+            while len(response) <= len(expected):
+                part = await loop.sock_recv(channel, len(expected) + 1 - len(response))
+                if not part:
+                    break
+                response.extend(part)
+    except (OSError, TimeoutError):
+        raise RuntimeError("Build reservation unconfirmed. Do not retry.") from None
+    if response == b"reserved " + pin:
+        raise RuntimeError("Build already reserved.")
+    if response != expected:
+        raise RuntimeError("Build reservation unconfirmed. Do not retry.")

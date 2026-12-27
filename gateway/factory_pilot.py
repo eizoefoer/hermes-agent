@@ -1,17 +1,21 @@
 """Owner-only admission and bounded brief. No execution or registration."""
 
 
-def admits_private_build(event, *, owner_id: int | None, authorized: bool, result: bool = False) -> bool:
+def admits_private_build(
+    event, *, owner_id: int | None, authorized: bool, result: bool = False, named_build: bool = False
+) -> bool:
     """Require normal gateway authorization AND a direct owner command.
 
-    owner_id must come from trusted operator policy. The sole command selects
+    owner_id must come from trusted operator policy. The build command selects
     a separately approved brief. No message text is forwarded to a worker.
     """
     if authorized is not True or type(owner_id) is not int or owner_id <= 0:
         return False
-    if type(result) is not bool:
+    if type(result) is not bool or type(named_build) is not bool or (result and named_build):
         return False
     command = "/factory_preview result" if result else "/factory_preview"
+    if named_build:
+        command = "/factory_preview build"
     raw = getattr(event, "raw_message", None)
     sender = getattr(raw, "from_user", None)
     chat = getattr(raw, "chat", None)
