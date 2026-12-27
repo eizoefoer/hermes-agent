@@ -459,7 +459,7 @@ def _follow_up(state, checked, brief, feedback, instructions):
                 state="review_required", live_dispatch_authorized=False)
 
 
-def _match_inputs(read, outcome):
+def _match_inputs(read, outcome, observation):
     """Compare the actual pinned inputs, excluding only per-run identity and one reviewed lesson."""
     plan = document(read("plan"))
     brief = read("generation/brief.json")
@@ -470,7 +470,25 @@ def _match_inputs(read, outcome):
         # the original instructions with no extra guidance, repair or reference.
         assignments = [dict(slot=a["slot"], paths=[a["path"]], instruction=a["instruction"]) for a in plan["arms"]]
         require(document(brief) == dict(task_id=outcome["task_id"], arms=assignments, output_format="function-v1"))
-    containers = set()
+    assembly = document(read("join/plan.json"))
+    selection = document(read("join/result.json"))["review_plan"]
+    if "context_files_sha256" not in assembly:
+        # Earlier joins pinned the complete file map through the source preview.
+        raw = read("preview")
+        require(digest(raw) == assembly["preview_sha256"])
+        preview = document(raw)
+        require(all(preview[key] == assembly[key] for key in (
+            "assignments", "task_id", "base", "brief_sha256", "context_path", "context_sha256",
+        )) and preview["review_plan"] == selection)
+        files = preview["file_sha256"]
+        context = digest(json.dumps(files, sort_keys=True).encode())
+        require(preview["context_files_sha256"] == context)
+        for arm in plan["arms"]:
+            require(files[arm["path"]] == arm["source_sha256"])
+        for row in observation.get("tests", [observation]):
+            require(files[row["path"]] == row["test_sha256"])
+        assembly["context_files_sha256"] = context
+    containers, runtime = set(), []
     for arm in plan["arms"]:
         require(arm.pop("brief_sha256") == digest(brief))
         arm.pop("preview_sha256")
@@ -479,13 +497,18 @@ def _match_inputs(read, outcome):
             # _join_lesson has already checked the exact four fields and their source.
             for field in ("reference", "reference_sha256", "lesson_review_sha256", "lesson_proposal_sha256"):
                 arm.pop(field)
-        inspection, = document(read(f"generation/{slot}/generation.after.json"))
-        containers.add(inspection["Id"])
-    assembly = document(read("join/plan.json"))
+        for phase in ("inspect", "after"):
+            inspection, = document(read(f"generation/{slot}/generation.{phase}.json"))
+            containers.add(inspection["Id"])
+            config = inspection["Config"]
+            # verify_local_execution already bound Cmd to the exact prompt.
+            # Only the daemon-assigned hostname varies with container identity.
+            require(config.pop("Hostname") == inspection["Id"][:12])
+            config.pop("Cmd")
+            runtime.append((config, inspection["HostConfig"]))
     for field in ("run", "root", "generation_batch_sha256", "brief_sha256", "preview_sha256"):
         assembly.pop(field)
-    selection = document(read("join/result.json"))["review_plan"]
-    return digest(_encode([plan, assembly, selection])), containers
+    return digest(_encode([plan, assembly, selection, runtime])), containers
 
 
 def _lesson_delta(control, guided):
@@ -514,7 +537,9 @@ def _lesson_delta(control, guided):
 
 def run(args, *, now, expected_generation=None, admission=None):
     control = getattr(args, "compare_control", None)
+    claim = getattr(args, "control_build_claim", None)
     if control is None:
+        require(claim is None)
         return _run_one(args, now=now, expected_generation=expected_generation, admission=admission)
 
     # Verify each receipt under its own lock. Compare the same immutable byte
@@ -528,6 +553,9 @@ def run(args, *, now, expected_generation=None, admission=None):
                                 generation_plan_sha256=plan, expect_sha256=receipt, execution=Path(capture),
                                 execution_sha256=pin, lesson_review_sha256=None, compare_control=None,
                                 worker_plan=None, build_claim=None, build_claim_sha256=None))
+    if claim is not None:
+        worker_plan, claim_path, baseline.build_claim_sha256 = claim
+        baseline.worker_plan, baseline.build_claim = Path(worker_plan), Path(claim_path)
     plain, (original, workers) = _run_one(baseline, now=now, match=True)
     guided, (current, others) = _run_one(args, now=now, match=True)
     require(original == current and len(workers | others) == 4)
@@ -638,7 +666,7 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
                      else comparison["baseline_order"])
         status = dict(result, receipt_sha256=digest(encoded), order=order, **lineage,
                       quota_scope="historical observation only" if result["budget"] else "offline only")
-        return (status, _match_inputs(read, outcome)) if match else status
+        return (status, _match_inputs(read, outcome, lineage["observed_test"])) if match else status
 
 
 def command(args):

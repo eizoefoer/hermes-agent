@@ -11487,6 +11487,10 @@ def _add_factory_arguments(factory_parser):
         help="Compare this reviewed lesson to a separately pinned unguided join. "
              "Both use the same local image and selected test pins. Read-only, no promotion.",
     )
+    observed.add_argument(
+        "--control-build-claim", nargs=3, metavar=("WORKER_PLAN", "CLAIM", "SHA256"),
+        help="Original control worker plan, capacity or resume claim and trusted claim pin for --compare-control",
+    )
 
 
 def cmd_factory(args):
