@@ -414,7 +414,9 @@ class PluginContext:
         handler: Callable,
         description: str = "",
         args_hint: str = "",
-    ) -> None:
+        *,
+        busy_policy: Optional[str] = None,
+    ) -> Optional[bool]:
         """Register a slash command (e.g. ``/lcm``) available in CLI and gateway sessions.
 
         The handler signature is ``fn(raw_args: str) -> str | None``.
@@ -432,7 +434,16 @@ class PluginContext:
         as free-form chat.
 
         Names conflicting with built-in commands are rejected with a warning.
+        The owner extension alone uses the newer dispatch policy. Its protected
+        path consumes busy requests without ever queuing them for later.
         """
+        if busy_policy is not None and not (
+            busy_policy == "dispatch" and name == "factory_preview"
+            and self.manifest.source == "user" and self.manifest.name == "factory-owner-preview"
+            and (self.manifest.key or self.manifest.name) == self.manifest.name
+            and not {"factory_preview", "factory-preview"}.intersection(self._manager._plugin_commands)
+        ):
+            raise ValueError("Unsupported plugin command dispatch policy")
         clean = name.lower().strip().lstrip("/").replace(" ", "-")
         if not clean:
             logger.warning(
@@ -461,6 +472,10 @@ class PluginContext:
             "args_hint": (args_hint or "").strip(),
         }
         logger.debug("Plugin %s registered command: /%s", self.manifest.name, clean)
+        if busy_policy is not None:
+            self._manager._plugin_commands[clean]["busy_policy"] = busy_policy
+            return True
+        return None
 
     # -- tool dispatch -------------------------------------------------------
 
@@ -1722,10 +1737,21 @@ def get_plugin_context_engine():
     return _ensure_plugins_discovered()._context_engine
 
 
+def get_factory_owner_handler() -> Optional[Callable]:
+    """Only the enabled operator-installed extension can receive a source."""
+    manager = get_plugin_manager()
+    plugin = manager._plugins.get("factory-owner-preview")
+    entry = manager._plugin_commands.get("factory_preview")
+    if (plugin and plugin.enabled and plugin.manifest.source == "user" and entry
+            and entry.get("plugin") == plugin.manifest.name and entry.get("busy_policy") == "dispatch"):
+        return entry["handler"]
+    return None
+
+
 def get_plugin_command_handler(name: str) -> Optional[Callable]:
     """Return the handler for a plugin-registered slash command, or ``None``."""
     entry = _ensure_plugins_discovered()._plugin_commands.get(name)
-    return entry["handler"] if entry else None
+    return entry["handler"] if entry and not entry.get("busy_policy") else None
 
 
 _PLUGIN_COMMAND_AWAIT_TIMEOUT_SECS = 30.0
@@ -1783,7 +1809,11 @@ def get_plugin_commands() -> Dict[str, dict]:
     Triggers idempotent plugin discovery so callers can use plugin commands
     before any explicit discover_plugins() call.
     """
-    return _ensure_plugins_discovered()._plugin_commands
+    commands = _ensure_plugins_discovered()._plugin_commands
+    # Owner commands must never be offered in the general command menus.
+    if commands.get("factory_preview", {}).get("busy_policy"):
+        return {name: entry for name, entry in commands.items() if name != "factory_preview"}
+    return commands
 
 
 def get_plugin_auxiliary_tasks() -> List[Dict[str, Any]]:

@@ -5161,6 +5161,32 @@ class TelegramAdapter(BasePlatformAdapter):
         event = self._build_message_event(msg, MessageType.COMMAND, update_id=update.update_id)
         event.text = self._clean_bot_trigger_text(event.text)
         event = self._apply_telegram_group_observe_attribution(event)
+        if event.text in ("/factory_preview result", "/factory_preview build"):
+            from hermes_cli.plugins import get_factory_owner_handler
+
+            if get_factory_owner_handler() is not None:
+                # Only the original PTB callback can attest direct transport.
+                # Never reconstruct it from a session, a relay, or a chat id.
+                import weakref
+                from hermes_cli.profiles import get_active_profile_name
+
+                source = event.source
+                if (getattr(update, "message", None) is not msg or event.raw_message is not msg
+                        or msg.text != event.text or source.chat_type != "dm"
+                        or getattr(self, "_owner_profile", None) is not None
+                        or get_active_profile_name() != "default"
+                        or self._app is None or getattr(context, "application", None) is not self._app
+                        or self._bot is None or self._app.bot is not self._bot
+                        or context.bot is not self._bot or msg.get_bot() is not self._bot
+                        or getattr(source, "profile", None) is not None
+                        or getattr(source, "profile_route_rejected", False)
+                        or getattr(source, "delivered_via_upstream_relay", False)):
+                    return
+                # These fields are transient in this single-profile adapter.
+                source._transport_adapter_ref = weakref.ref(self)
+                source.profile = None
+                source.profile_route_rejected = False
+                source.delivered_via_upstream_relay = False
         await self.handle_message(event)
 
     async def _handle_location_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
