@@ -2,9 +2,11 @@ from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 import hashlib
+import io
 import json
 import os
 import socket
+import tarfile
 
 import pytest
 
@@ -402,7 +404,7 @@ def _git_blob_id(content):
     return hashlib.sha1(f"blob {len(content)}\0".encode() + content).hexdigest()
 
 
-def _generated_join(join, *, different_worker_output=False, files=None):
+def _generated_join(join, *, different_worker_output=False, files=None, selected_tests=None):
     run = join.run.with_name("generated")
     run.mkdir(mode=0o700)
     join_path = join.run.rename(run / "join")
@@ -416,6 +418,8 @@ def _generated_join(join, *, different_worker_output=False, files=None):
     generation_plan = json.loads(files["plan"])
     plan = json.loads((join_path / "plan.json").read_bytes())
     result = json.loads((join_path / "result.json").read_bytes())
+    if selected_tests is not None:
+        result["review_plan"]["tests"]["selected"] = selected_tests
     batch = json.loads((join_path / "build-batch.json").read_bytes())
     first_arm = generation_plan["arms"][0]
     identity = {key: first_arm[key] for key in ("task_id", "base", "brief_sha256", "preview_sha256")}
@@ -515,6 +519,143 @@ def test_generated_join_requires_explicit_generation_opt_in(join):
     with pytest.raises(ValueError):
         _run(args, run=args.run / "join", generation_plan_sha256=None)
     assert not list(args.state_dir.iterdir())
+
+
+def _captured_test(join, *, exit_code=0):
+    selected_test = join.run.parent / "test_left.py"
+    test_bytes = b"assert True\n"
+    selected_test.write_bytes(test_bytes)
+    plan = json.loads((join.run / "plan").read_bytes())
+    entries = {selected_test.name: test_bytes}
+    for arm in plan["arms"]:
+        output = join.run / "generation" / arm["slot"] / "generation.stdout"
+        entries[arm["path"]] = arm["source"].encode() + b"\n\n" + output.read_bytes()
+    bundle = io.BytesIO()
+    with tarfile.open(fileobj=bundle, mode="w") as archive:
+        for path, content in sorted(entries.items()):
+            member = tarfile.TarInfo(path)
+            member.size = len(content)
+            member.mode = 0o644
+            archive.addfile(member, io.BytesIO(content))
+
+    result = json.loads((join.run / "join/result.json").read_bytes())
+    captured = dict(tree=result["tree"], result=join.join_sha256,
+                    archive=_digest(bundle.getvalue()), test=_digest(test_bytes), exit=exit_code,
+                    observed="captured stdout", stderr="captured stderr", state="review_required")
+    execution = join.run.parent / "execution.json"
+    execution.write_bytes(_capture_json(captured))
+    args = dict(execution=execution, execution_sha256=_digest(execution.read_bytes()),
+                selected_test_file=selected_test, selected_test_sha256=_digest(test_bytes))
+    return args, captured
+
+
+def _capture_json(captured):
+    return (json.dumps(captured, sort_keys=True) + "\n").encode()
+
+
+@pytest.mark.parametrize(("exit_code", "verdict"), [(0, "pass"), (3, "fail")])
+def test_generated_join_status_projects_one_observed_test_without_changing_review(join, exit_code, verdict):
+    join = _generated_join(join, selected_tests=["test_left.py"])
+    reviewed = _run(join)
+    args, captured = _captured_test(join, exit_code=exit_code)
+    before = _snapshot(join.run.parent)
+    status = _run(join, "status", expect_sha256=reviewed["receipt_sha256"], **args)
+    assert status == dict(reviewed, observed_test={
+        "path": "test_left.py",
+        "exit": exit_code,
+        "verdict": verdict,
+        "execution_sha256": args["execution_sha256"],
+        "archive_sha256": captured["archive"],
+        "test_sha256": args["selected_test_sha256"],
+        "origin": "operator_supplied",
+        "ci_verified": False,
+    })
+    assert status["observed_test"]["ci_verified"] is False
+    assert "captured stdout" not in json.dumps(status)
+    assert "captured stderr" not in json.dumps(status)
+    assert _run(join, "status", expect_sha256=reviewed["receipt_sha256"]) == reviewed
+    assert _snapshot(join.run.parent) == before
+
+
+@pytest.mark.parametrize("missing", ["execution", "execution_sha256", "selected_test_file", "selected_test_sha256"])
+def test_generated_join_status_rejects_incomplete_test_evidence(join, missing):
+    join = _generated_join(join, selected_tests=["test_left.py"])
+    reviewed = _run(join)
+    args, _ = _captured_test(join)
+    del args[missing]
+    before = _snapshot(join.run.parent)
+    with pytest.raises(ValueError):
+        _run(join, "status", expect_sha256=reviewed["receipt_sha256"], **args)
+    assert _snapshot(join.run.parent) == before
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("tree", "0" * 40), ("result", "0" * 64), ("archive", "0" * 64), ("test", "0" * 64),
+    ("state", "approved"), ("exit", False), ("exit", 256),
+])
+def test_generated_join_status_rejects_invalid_capture_with_matching_file_pin(join, field, value):
+    join = _generated_join(join, selected_tests=["test_left.py"])
+    reviewed = _run(join)
+    args, captured = _captured_test(join)
+    captured[field] = value
+    raw = _capture_json(captured)
+    args["execution"].write_bytes(raw)
+    args["execution_sha256"] = _digest(raw)
+    before = _snapshot(join.run.parent)
+    with pytest.raises(ValueError):
+        _run(join, "status", expect_sha256=reviewed["receipt_sha256"], **args)
+    assert _snapshot(join.run.parent) == before
+
+
+def test_generated_join_status_rejects_replaced_test_with_matching_file_and_capture_pins(join):
+    join = _generated_join(join, selected_tests=["test_left.py"])
+    reviewed = _run(join)
+    args, captured = _captured_test(join)
+    changed_test = b"assert False\n"
+    args["selected_test_file"].write_bytes(changed_test)
+    args["selected_test_sha256"] = captured["test"] = _digest(changed_test)
+    raw = _capture_json(captured)
+    args["execution"].write_bytes(raw)
+    args["execution_sha256"] = _digest(raw)
+    before = _snapshot(join.run.parent)
+    with pytest.raises(ValueError):
+        _run(join, "status", expect_sha256=reviewed["receipt_sha256"], **args)
+    assert _snapshot(join.run.parent) == before
+
+
+@pytest.mark.parametrize("artifact", ["execution", "selected_test_file"])
+def test_generated_join_status_rejects_test_evidence_mutated_since_pinning(join, artifact):
+    join = _generated_join(join, selected_tests=["test_left.py"])
+    reviewed = _run(join)
+    args, captured = _captured_test(join)
+    changes = {"execution": _capture_json(dict(captured, observed="changed stdout")),
+               "selected_test_file": b"assert False\n"}
+    args[artifact].write_bytes(changes[artifact])
+    before = _snapshot(join.run.parent)
+    with pytest.raises(ValueError):
+        _run(join, "status", expect_sha256=reviewed["receipt_sha256"], **args)
+    assert _snapshot(join.run.parent) == before
+
+
+def test_generated_join_rejects_observed_test_evidence_without_existing_review_status(join):
+    join = _generated_join(join, selected_tests=["test_left.py"])
+    args, _ = _captured_test(join)
+    before = _snapshot(join.run.parent)
+    with pytest.raises(ValueError):
+        _run(join, "review", **args)
+    with pytest.raises(ValueError):
+        _run(join, "status", expect_sha256="0" * 64, **args)
+    assert _snapshot(join.run.parent) == before
+
+
+def test_generated_join_status_rejects_one_capture_for_multiple_selected_tests(join):
+    join = _generated_join(join)
+    reviewed = _run(join)
+    args, _ = _captured_test(join)
+    before = _snapshot(join.run.parent)
+    with pytest.raises(ValueError):
+        _run(join, "status", expect_sha256=reviewed["receipt_sha256"], **args)
+    assert _snapshot(join.run.parent) == before
 
 
 @pytest.mark.skipif(
