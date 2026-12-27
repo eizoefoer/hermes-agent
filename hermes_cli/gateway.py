@@ -3438,7 +3438,20 @@ def _guard_official_docker_root_gateway() -> None:
     sys.exit(1)
 
 
-def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False):
+def run_private_preview_gateway(*, owner_id: int):
+    """Trusted supervisor only. Consume one connected stdin, then seal it off."""
+    import socket
+    from gateway.factory_pilot import ReviewChannel
+
+    with socket.socket(fileno=os.dup(0)) as channel:
+        with open(os.devnull, "rb") as null:
+            os.dup2(null.fileno(), 0)
+        if channel.get_inheritable():
+            raise RuntimeError("review stream must be private")
+        run_gateway(review_channel=ReviewChannel(owner_id, channel))
+
+
+def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, *, review_channel=None):
     """Run the gateway in foreground.
 
     Args:
@@ -3572,7 +3585,11 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False):
 
     success = False
     try:
-        success = asyncio.run(start_gateway(replace=replace, verbosity=verbosity))
+        options = {}
+        if review_channel is not None:
+            # Provisioned by the trusted embedding process only, never chat or CLI input.
+            options["review_channel"] = review_channel
+        success = asyncio.run(start_gateway(replace=replace, verbosity=verbosity, **options))
         _exit_diag("asyncio.run.returned", success=success)
     except KeyboardInterrupt:
         # On Windows-detached runs this shouldn't fire (we absorb SIGINT above),
