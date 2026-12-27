@@ -14,10 +14,12 @@ concurrently under distinct configurations).
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from hermes_constants import get_hermes_home
 from typing import Any, Optional
@@ -501,6 +503,19 @@ def write_pid_file() -> None:
         raise
 
 
+@lru_cache(maxsize=1)
+def _runtime_code_identity(_pid: int) -> tuple[Optional[str], str]:
+    """Capture the build at first status write. A forked child gets its own entry."""
+    from hermes_cli import __version__
+    from hermes_cli.build_info import get_build_sha
+
+    # A mutable checkout's HEAD cannot identify code already loaded in memory.
+    sha = get_build_sha(short=0)
+    if not sha or sha == "0" * 40 or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        sha = None
+    return sha, __version__
+
+
 def write_runtime_status(
     *,
     gateway_state: Any = _UNSET,
@@ -521,6 +536,7 @@ def write_runtime_status(
     payload["pid"] = current_record["pid"]
     payload["argv"] = current_record["argv"]
     payload["start_time"] = current_record["start_time"]
+    payload["code_sha"], payload["code_version"] = _runtime_code_identity(current_record["pid"])
     payload["updated_at"] = _utc_now_iso()
 
     if gateway_state is not _UNSET:
