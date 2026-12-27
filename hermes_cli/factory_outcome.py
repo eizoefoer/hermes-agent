@@ -246,6 +246,53 @@ def verify_outcome(read: Callable[[str], bytes], *, plan_sha256: str, batch_sha2
                 workers=workers, state="review_required", live_dispatch_authorized=False)
 
 
+def verify_local_execution(read, outcome, image_sha256):
+    """Match a pinned correction's original workers to the offline CPU invocation.
+
+    The operator identifies a trusted image independently. The immutable image
+    and model path identify its artifact. A filename alone cannot name a model
+    version, and no billing information is inferred from container timings.
+    """
+    if not _matches(_SHA256, image_sha256):
+        raise ValueError("expected a local image digest")
+    image = "sha256:" + image_sha256
+    plan = _json(_evidence(read, "plan", limit=2**20, digest=outcome["plan_sha256"]), "plan")
+    arms = _arms(plan)
+    runtime, model = "/opt/llama-b12552/llama-completion", "/opt/qwen-model.gguf"
+    execution = {}
+    for slot, arm in arms.items():
+        worker = outcome["workers"][slot]
+        if worker["image"] != image:
+            raise ValueError("unexpected offline image")
+        prompt = _plan_prompt(arm)
+        args = [
+            "-i", "PATH=/usr/bin:/bin", "HOME=/tmp",
+            "LD_LIBRARY_PATH=/opt/llama-b12552:/opt/debian/usr/lib/aarch64-linux-gnu",
+            runtime, "-m", model, "-p", prompt.decode(), "-n", "192", "-c", "2048",
+            "-t", "2", "--temp", "0", "--single-turn", "--no-display-prompt", "--simple-io",
+        ]
+        for kind in ("inspect", "after"):
+            pin = worker["observed_inspection_sha256"][kind]
+            raw = _evidence(read, f"generation/{slot}/generation.{kind}.json", digest=pin)
+            container, = _json(raw, "local worker inspection")
+            host, config = container["HostConfig"], container["Config"]
+            if (container["Image"] != image or container["Path"] != "/usr/bin/env"
+                    or container["Args"] != args or config["Cmd"] != args
+                    or config["Entrypoint"] != ["/usr/bin/env"] or config["Image"] != image
+                    or config["User"] != "65534:65534" or container["Mounts"] != []
+                    or host["NetworkMode"] != "none" or set(container["NetworkSettings"]["Networks"]) != {"none"}
+                    or host["PidMode"] != "" or host["IpcMode"] != "private"
+                    or host["ReadonlyRootfs"] is not True or host["Privileged"] is not False
+                    or host["CapDrop"] != ["ALL"] or host["SecurityOpt"] != ["no-new-privileges"]
+                    or host["Tmpfs"] != {"/tmp": "rw,nosuid,nodev,noexec,size=64m"}
+                    or host["Memory"] != 2**31 or host["NanoCpus"] != 2_000_000_000 or host["PidsLimit"] != 32
+                    or any(host.get(k) for k in ("Binds", "Mounts", "VolumesFrom", "Devices", "DeviceRequests", "CapAdd"))):
+                raise ValueError("offline invocation or isolation mismatch")
+        execution[slot] = dict(route="offline_container", image=image, runtime=runtime, model_path=model,
+                               prompt_sha256=sha256(prompt).hexdigest(), output_sha256=worker["output_sha256"])
+    return execution
+
+
 def _join_path(value):
     # Accept simple literal names that Git emits without quoting and that can be
     # displayed as path labels. The reader never opens a path from a payload.
