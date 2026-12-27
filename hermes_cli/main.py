@@ -11419,6 +11419,12 @@ def cmd_completion(args, parser=None):
         print(generate_bash(parser))
 
 
+def cmd_factory(args):
+    from hermes_cli.factory_review import command
+
+    command(args)
+
+
 def cmd_prompt_size(args):
     """Show a byte/char breakdown of the system prompt + tool schemas."""
     from hermes_cli.prompt_size import cmd_prompt_size as _impl
@@ -11459,7 +11465,7 @@ _BUILTIN_SUBCOMMANDS = frozenset(
         "acp", "auth", "backup", "bundles", "checkpoints", "claw", "completion",
         "computer-use",
         "config", "cron", "curator", "dashboard", "debug", "doctor",
-        "dump", "fallback", "gateway", "hooks", "import", "insights",
+        "dump", "factory", "fallback", "gateway", "hooks", "import", "insights",
         "gui", "desktop", "kanban", "login", "logout", "logs", "lsp", "mcp", "memory", "migrate",
         "model", "pairing", "plugins", "portal", "postinstall", "profile", "proxy",
         "prompt-size",
@@ -14855,6 +14861,21 @@ Examples:
     )
     prompt_size_parser.set_defaults(func=cmd_prompt_size)
 
+    factory_parser = subparsers.add_parser(
+        "factory", help="Verify a retained two-worker correction and manage local review order",
+        description="Review a private Factory export offline. No dispatch, code execution or promotion.",
+    )
+    factory_parser.add_argument("action", choices=["review", "status", "resume", "prioritize", "rollback"],
+                                help="Review once, inspect, resume a budget hold, or change/restore review order")
+    factory_parser.add_argument("--run", required=True, type=Path, help="Read-only corrected-run directory")
+    factory_parser.add_argument("--manifest-sha256", required=True, help="Independent pin of verified-inputs.sha256")
+    factory_parser.add_argument("--state-dir", required=True, type=Path, help="Separate existing private directory (0700)")
+    factory_parser.add_argument("--expect-sha256", help="Last returned receipt_sha256 (required after review)")
+    factory_parser.add_argument("--quota", type=Path, help="Optional paired Plus receipt for a budget-gated handoff")
+    factory_parser.add_argument("--quota-sha256", help="Independent pin of --quota")
+    factory_parser.add_argument("--previous-quota", type=Path, help="Original blocking receipt, only for resume")
+    factory_parser.set_defaults(func=cmd_factory)
+
     # =========================================================================
     # Parse and execute
     # =========================================================================
@@ -14917,6 +14938,12 @@ Examples:
     else:
         subparsers.required = False
         args = parser.parse_args(_processed_argv)
+
+    # The offline reader cannot be combined with top-level agent actions.
+    if args.command == "factory":
+        if sys.argv[1:2] != ["factory"] or getattr(args, "oneshot", None):
+            parser.error("use hermes factory without global agent options")
+        return cmd_factory(args)
 
     # Handle --version flag
     if args.version:
