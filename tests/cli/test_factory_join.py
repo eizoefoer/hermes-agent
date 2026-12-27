@@ -1,6 +1,6 @@
 from argparse import Namespace
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import timedelta
+from datetime import timedelta, timezone
 import hashlib
 import io
 import json
@@ -220,11 +220,22 @@ def _build_lineage_inputs(join, *, decision="ready", mismatch=None,
     )
 
 
+def _replace_claim(path):
+    record = json.loads(path.read_bytes())
+    # Keep the assessment instant and quota valid while changing the publication bytes.
+    record["assessed_at"] = NOW.astimezone(timezone(timedelta(hours=1))).isoformat()
+    changed = factory_review._encode(record)
+    path.write_bytes(changed)
+    return _digest(changed)
+
+
 @pytest.mark.skipif(
     not hasattr(socket, "SO_PEERCRED") or not hasattr(os, "O_TMPFILE"),
     reason="requires Linux local peer credentials and anonymous files",
 )
-@pytest.mark.parametrize("unit_receipt", ["ok", "held", "failed", "wrong-commit", "generated-repair", "unmapped"])
+@pytest.mark.parametrize("unit_receipt", [
+    "ok", "ready", "held", "changed-capacity", "failed", "wrong-commit", "generated-repair", "unmapped",
+])
 def test_operator_join_only_reviews_both_frozen_units(directory, join, unit_receipt, monkeypatch):
     artifacts = {path.name: path.read_bytes() for path in join.run.iterdir()}
     brief = b'{"task_id":"synthetic"}'
@@ -294,6 +305,17 @@ def test_operator_join_only_reviews_both_frozen_units(directory, join, unit_rece
     inputs = dict(brief=brief, plan=plan, plan_sha256=pin, units=units,
                   expected_tree=joined_plan["expected_tree"],
                   context_sha256=joined_plan["context_sha256"], factory=factory)
+    if unit_receipt == "changed-capacity":
+        reserve = private_preview._reserve_planned_build
+
+        def replace_capacity(*args, **kwargs):
+            accepted, published_pin = reserve(*args, **kwargs)
+            if accepted:
+                assert _replace_claim(reservation / "capacity.json") != published_pin
+            return accepted, published_pin
+
+        monkeypatch.setattr(private_preview, "_reserve_planned_build", replace_capacity)
+
     with ThreadPoolExecutor(1) as executor:
         def submit(**options):
             return executor.submit(
@@ -361,18 +383,30 @@ def test_operator_join_only_reviews_both_frozen_units(directory, join, unit_rece
                 private_preview.resume_planned_join(join.state_dir, **inputs, **recovery)
             assert _snapshot(reservation) == after_resume
         else:
-            operation = submit()
+            if unit_receipt in ("ready", "changed-capacity"):
+                monkeypatch.setattr(private_preview, "_budget_now", lambda: NOW)
+                ready = _json(receipt(account_id="synthetic-plus-account"))
+                operation = submit(quota=ready, quota_sha256=_digest(ready))
+            else:
+                operation = submit()
             if unit_receipt in ("generated-repair", "unmapped"):
                 with pytest.raises(ValueError):
                     operation.result(timeout=3)
                 assert not reservation.exists() and not list(directory.iterdir()) and not phases
                 return
             _request_build(directory, operation, pin, "accepted")
-            if unit_receipt != "ok":
+            if unit_receipt not in ("ok", "ready"):
                 with pytest.raises(ValueError):
                     operation.result(timeout=5)
-                assert phases and phases[0] == "prepare"
                 assert not list(review.glob("*.json"))
+                if unit_receipt == "changed-capacity":
+                    before = _snapshot(reservation)
+                    operation = submit()
+                    _request_build(directory, operation, pin, "reserved")
+                    assert operation.result(timeout=5) is False
+                    assert _snapshot(reservation) == before
+                else:
+                    assert phases and phases[0] == "prepare"
                 return
             verdict = operation.result(timeout=5)
 
@@ -381,7 +415,44 @@ def test_operator_join_only_reviews_both_frozen_units(directory, join, unit_rece
         assert verdict["outcome"]["candidate_executed"] is verdict["outcome"]["tests_executed"] is False
         assert tuple(verdict["outcome"]["workers"][slot]["commit"] for slot in ("left", "right")) == units
         receipt_path = review / f"{_digest(artifacts['plan.json'])}.json"
-        assert _digest(receipt_path.read_bytes()) == verdict["receipt_sha256"]
+        saved = receipt_path.read_bytes()
+        assert _digest(saved) == verdict["receipt_sha256"]
+        status = dict(run=run, state_dir=review, join_sha256=_digest(artifacts["result.json"]),
+                      expect_sha256=verdict["receipt_sha256"])
+        if unit_receipt in ("ready", "held"):
+            resumed = unit_receipt == "held"
+            claim = reservation / ("resume.json" if resumed else "capacity.json")
+            claim_pin = _digest(claim.read_bytes())
+            lineage = dict(worker_plan_sha256=pin, claim_sha256=claim_pin, brief_sha256=brief_pin,
+                           resumed_from=pins[0] if resumed else None)
+            if resumed:
+                lineage.update(_join_binding(Namespace(run=run)))
+            assert verdict["build_lineage"] == json.loads(saved)["build_lineage"] == lineage
+
+            worker_plan = join.run.parent / "admitted-plan.json"
+            worker_plan.write_bytes(plan)
+            worker_plan.chmod(0o600)
+            options = dict(worker_plan=worker_plan, build_claim=claim, build_claim_sha256=claim_pin)
+            before = _snapshot(reservation)
+            assert _run(join, "status", **status, **options) == verdict
+            for missing in (None, *options):
+                supplied = {} if missing is None else {
+                    key: value for key, value in options.items() if key != missing
+                }
+                with pytest.raises(ValueError):
+                    _run(join, "status", **status, **supplied)
+            assert _snapshot(reservation) == before
+
+            alternate_pin = _replace_claim(claim)
+            assert alternate_pin != claim_pin
+            changed = _snapshot(reservation)
+            with pytest.raises(ValueError):
+                _run(join, "status", **status, **dict(options, build_claim_sha256=alternate_pin))
+            assert _snapshot(reservation) == changed
+        else:
+            assert "build_lineage" not in json.loads(saved)
+            assert _run(join, "status", **status) == verdict
+
         operation = submit()
         _request_build(directory, operation, pin, "reserved")
         assert operation.result(timeout=5) is False
@@ -791,8 +862,10 @@ def test_generated_join_status_rejects_one_capture_for_multiple_selected_tests(j
     not hasattr(socket, "SO_PEERCRED") or not hasattr(os, "O_TMPFILE"),
     reason="requires Linux local peer credentials and anonymous files",
 )
-@pytest.mark.parametrize("scenario", ["ok", "wrong_image", "failed_worker", "host_mount", "executable", "profile_drift"])
-def test_operator_local_generation_joins_once_and_verifies_original_workers(directory, join, scenario):
+@pytest.mark.parametrize("scenario", [
+    "ok", "budgeted", "wrong_image", "failed_worker", "host_mount", "executable", "profile_drift",
+])
+def test_operator_local_generation_joins_once_and_verifies_original_workers(directory, join, scenario, monkeypatch):
     from tests.cli.test_factory_review import _local_inspections
 
     brief = b'{"task_id":"synthetic"}'
@@ -888,22 +961,27 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
         return artifacts["result.json"]
 
     with ThreadPoolExecutor(1) as executor:
-        def submit():
+        def submit(**options):
             return executor.submit(
                 private_preview.serve_planned_join, directory, join.state_dir,
                 gateway_pid=os.getpid(), brief=brief, plan=plan, plan_sha256=pin,
                 units=None, expected_tree=None, context_sha256=joined_plan["context_sha256"],
-                local_image_sha256=image_pin, factory=factory, inspect_local=inspect_local, timeout=5,
+                local_image_sha256=image_pin, factory=factory, inspect_local=inspect_local, timeout=5, **options,
             )
 
-        operation = submit()
+        if scenario == "budgeted":
+            monkeypatch.setattr(private_preview, "_budget_now", lambda: NOW)
+            ready = _json(receipt(account_id="synthetic-plus-account"))
+            operation = submit(quota=ready, quota_sha256=_digest(ready))
+        else:
+            operation = submit()
         if scenario in ("executable", "profile_drift"):
             with pytest.raises(ValueError):
                 operation.result(timeout=3)
             assert not reservation.exists() and not list(directory.iterdir()) and not phases
             return
         _request_build(directory, operation, pin, "accepted")
-        if scenario == "ok":
+        if scenario in ("ok", "budgeted"):
             verdict = operation.result(timeout=5)
             outcome = verdict["outcome"]
             assert verdict["phase"] == "review_required"
@@ -916,7 +994,22 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
                 assert worker["image"] == _IMAGE
                 assert worker["output_sha256"] == _digest(files[f"generation/{slot}/generation.stdout"])
             receipt_path = review / f"{_digest(artifacts['plan.json'])}.json"
-            assert _digest(receipt_path.read_bytes()) == verdict["receipt_sha256"]
+            saved = receipt_path.read_bytes()
+            assert _digest(saved) == verdict["receipt_sha256"]
+            if scenario == "budgeted":
+                claim = reservation / "capacity.json"
+                claim_pin = _digest(claim.read_bytes())
+                lineage = dict(worker_plan_sha256=pin, claim_sha256=claim_pin,
+                               brief_sha256=brief_pin, resumed_from=None)
+                assert verdict["build_lineage"] == json.loads(saved)["build_lineage"] == lineage
+                before = _snapshot(reservation)
+                status = _run(evidence, "status", run=generated, state_dir=review,
+                              expect_sha256=verdict["receipt_sha256"], worker_plan=generated / "plan",
+                              build_claim=claim, build_claim_sha256=claim_pin, local_image_sha256=image_pin)
+                assert status == verdict
+                assert _snapshot(reservation) == before
+            else:
+                assert "build_lineage" not in json.loads(saved)
             expected_phases = ["generate", "prepare", "resume", "readback"]
         else:
             with pytest.raises(ValueError):

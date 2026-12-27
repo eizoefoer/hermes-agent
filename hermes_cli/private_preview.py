@@ -459,8 +459,11 @@ def _commit_planned_build(
         # The durable reservation commits the request. Losing the reply
         # must neither suppress the callback nor permit another attempt.
         if accepted:
-            build(brief)
-        elif accepted is None and join_hold is not None:
+            if join_hold is None:
+                build(brief)
+            else:
+                build(brief, claim=("capacity.json", receipt_pin))
+        elif accepted is None and join_hold is not None and join_hold[1] is not None:
             # Give the operator the pin from the actual no-replace publication,
             # even on a lost reply. Never derive it from a later file read.
             join_hold[1](receipt_pin)
@@ -519,9 +522,13 @@ def resume_planned_build(
         resumed["resumed_from"] = expect_sha256
         # Recheck after flushing, immediately before publishing the claim.
         # Once published, expiry must not suppress the callback.
-        if not _save(slot, Path("resume.json"), None, _encode(resumed), can_create=_claim_open):
+        encoded = _encode(resumed)
+        if not _save(slot, Path("resume.json"), None, encoded, can_create=_claim_open):
             return None
-    build(brief)
+    if _join_inputs_sha256 is None:
+        build(brief)
+    else:
+        build(brief, claim=("resume.json", digest(encoded)))
     return True
 
 
@@ -706,6 +713,7 @@ def serve_planned_build(
         state, brief=brief, plan=plan, plan_sha256=plan_sha256, build=build,
         expect_sha256=hold_pin, previous_quota=quota, quota=fresh, quota_sha256=fresh_pin,
         _claim_open=lambda: time_left() > 0,
+        _join_inputs_sha256=_join_hold[0] if _join_hold is not None else None,
     )
 
 
@@ -761,7 +769,9 @@ def serve_planned_join(
     No automatic model fallback.
 
     Return False for a duplicate, None for a capacity hold, or the persisted
-    review. A gateway acknowledgement means reservation only. Even a failed
+    review. For a budgeted join, retain the worker plan and capacity
+    record (also resume.json on recovery) for later Factory status.
+    A gateway acknowledgement means reservation only. Even a failed
     worker consumes it. No candidate or selected test is executed here.
 
     To resume in a later process instead of waiting on a future, provide
@@ -775,7 +785,7 @@ def serve_planned_join(
         return serve_planned_build(
             directory, state, gateway_pid=gateway_pid, brief=brief, plan=plan, plan_sha256=plan_sha256,
             build=build, timeout=timeout, quota=quota, quota_sha256=quota_sha256, recovery=recovery,
-            _join_hold=(binding, on_hold) if on_hold is not None else None,
+            _join_hold=(binding, on_hold) if quota is not None else None,
         )
 
     return _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context_sha256,
@@ -867,7 +877,7 @@ def _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context
     check_inputs()
     verdict = None
 
-    def join(received):
+    def join(received, *, claim=None):
         nonlocal verdict
         require(received == brief)
         impact = check_inputs()
@@ -912,7 +922,11 @@ def _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context
                                generation_plan_sha256=plan_sha256 if generate else None,
                                manifest_sha256=None, expect_sha256=None, quota=None, quota_sha256=None,
                                previous_quota=None)
-        verdict = factory_review.run(args, now=_budget_now(), expected_generation=generation)
+        # Use the publication pin from admission, never a hash derived
+        # from the slot after workers have had access to it.
+        admission = (slot / claim[0], claim[1], plan) if claim is not None else None
+        verdict = factory_review.run(args, now=_budget_now(), expected_generation=generation,
+                                     admission=admission)
         if generate:
             verdict["local_execution"] = execution
 

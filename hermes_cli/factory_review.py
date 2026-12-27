@@ -197,7 +197,7 @@ def _join_inputs_sha256(units, expected_tree, context_sha256, local_image_sha256
     )))
 
 
-def _build_lineage(args, read, outcome):
+def _build_lineage(args, read, outcome, admission):
     """Match independently pinned historical inputs, without granting authority.
 
     The join's plan.json describes patch assembly. The claim pins a different
@@ -206,15 +206,21 @@ def _build_lineage(args, read, outcome):
     """
     options = ("build_claim", "build_claim_sha256", "worker_plan")
     supplied = [getattr(args, name, None) is not None for name in options]
-    if not any(supplied):
+    if admission is not None:
+        # Only the foreground join can attach a claim to a new review.
+        require(not any(supplied) and args.action == "review" and args.join_sha256)
+        claim_path, claim_pin, raw = admission
+    elif any(supplied):
+        require(all(supplied) and args.action == "status" and getattr(args, "join_sha256", None))
+        claim_path, claim_pin = args.build_claim, args.build_claim_sha256
+        raw = _read(args.worker_plan, 512 * 1024)
+    else:
         return {}
-    require(all(supplied) and args.action == "status" and getattr(args, "join_sha256", None))
     # Use the same cached bytes that passed verify_join, including the
     # assembly plan bound to the result through its checkpoint.
     generation_pin = getattr(args, "generation_plan_sha256", None)
     prefix = "join/" if generation_pin is not None else ""
     joined = document(read(prefix + "result.json"))
-    raw = _read(args.worker_plan, 512 * 1024)
     worker_pin = digest(raw)
     require(generation_pin is None or worker_pin == generation_pin)
     plan = document(raw)
@@ -235,25 +241,28 @@ def _build_lineage(args, read, outcome):
         require(isinstance(row["reservation"], list))
         device, inode = row["reservation"]
         require(type(device) is int and device >= 0 and type(inode) is int and inode > 0)
+        if admission is not None:
+            info = os.fstat(directory)
+            require((device, inode) == (info.st_dev, info.st_ino))
         budget = row["budget"]
         require(budget["live_dispatch_authorized"] is False and budget["decision"] == decision)
         require(_matches(_SHA256, budget["receipt_sha256"]))
         require(datetime.fromisoformat(row["assessed_at"]).tzinfo is not None)
         return row
 
-    name = args.build_claim.name
+    name = claim_path.name
     require(name in ("capacity.json", "resume.json"))
     resumed = name == "resume.json"
     held = None
-    with _directory(args.build_claim.parent) as fd:
-        claim = read_claim(fd, name, args.build_claim_sha256, "claimed", "recovered" if resumed else "ready")
+    with _directory(claim_path.parent) as fd:
+        claim = read_claim(fd, name, claim_pin, "claimed", "recovered" if resumed else "ready")
         require(("resumed_from" in claim) == resumed)
         if resumed:
             held = read_claim(fd, "capacity.json", claim["resumed_from"], "waiting_for_capacity", "hold")
             require("resumed_from" not in held and held["reservation"] == claim["reservation"])
             require(held["budget"]["receipt_sha256"] != claim["budget"]["receipt_sha256"])
             require(datetime.fromisoformat(held["assessed_at"]) < datetime.fromisoformat(claim["assessed_at"]))
-    lineage = dict(claim_sha256=args.build_claim_sha256, worker_plan_sha256=worker_pin,
+    lineage = dict(claim_sha256=claim_pin, worker_plan_sha256=worker_pin,
                    brief_sha256=joined["brief_sha256"], resumed_from=claim.get("resumed_from"))
     # Earlier claims bind only the worker plan. A transferred join must
     # match both halves of its stronger binding or fail without a verdict.
@@ -431,7 +440,7 @@ def _follow_up(state, checked, brief, feedback, instructions):
                 state="review_required", live_dispatch_authorized=False)
 
 
-def run(args, *, now, expected_generation=None):
+def run(args, *, now, expected_generation=None, admission=None):
     """Recheck inputs on every read and serialize same-state operator handoff."""
     get_effective_uid = getattr(os, "geteuid", None)
     if get_effective_uid is None or os.name != "posix":
@@ -475,7 +484,7 @@ def run(args, *, now, expected_generation=None):
             # before assembly. Bind this write to that exact evidence snapshot.
             require(args.action == "review" and outcome["kind"] == "generated_join")
             require(_encode(outcome["generation"]) == _encode(expected_generation))
-        lineage = _build_lineage(args, read, outcome)
+        lineage = _build_lineage(args, read, outcome, admission)
         if image_pin is not None:
             require(args.action in {"status", "preview", "follow-up"} and (
                 args.manifest_sha256 is not None or outcome.get("kind") == "generated_join"
@@ -489,7 +498,13 @@ def run(args, *, now, expected_generation=None):
         else:
             old = document(raw)
             require(_encode(old) == raw and (args.expect_sha256 is None or digest(raw) == args.expect_sha256))
+        if admission is not None:
+            require(old is None)
+        if old is not None and "build_lineage" in old:
+            require("build_lineage" in lineage and old["build_lineage"] == lineage["build_lineage"])
         result = _transition(args, now, outcome, compare, old)
+        if admission is not None:
+            result = dict(result, **lineage)
         if observe:
             require(result["phase"] == "review_required")
             lineage["observed_test"] = _observed_test(args, outcome, read)
