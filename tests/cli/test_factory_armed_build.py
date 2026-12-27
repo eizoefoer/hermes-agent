@@ -193,7 +193,7 @@ def test_existing_entry(directory, frozen_build, name):
     build.assert_not_called()
 
 
-@pytest.mark.parametrize("outcome", ["recovered", "wrong-pin", "cancelled", "timeout"])
+@pytest.mark.parametrize("outcome", ["recovered", "wrong-pin", "cancelled", "timeout", "expired-during-write"])
 def test_held_offer_waits_for_operator_evidence(directory, frozen_build, monkeypatch, outcome):
     state, brief, _, pin = frozen_build
     capacity = state / sha256(brief).hexdigest() / "capacity.json"
@@ -238,6 +238,17 @@ def test_held_offer_waits_for_operator_evidence(directory, frozen_build, monkeyp
         elif outcome != "timeout":
             monkeypatch.setattr(private_preview, "_budget_now", lambda: RECOVERED_AT)
             fresh, fresh_pin = pinned(receipt(sample=RECOVERED_AT, account_id=ACCOUNT))
+            if outcome == "expired-during-write":
+                sync = os.fsync
+                wall = time.time
+
+                def delayed_sync(fd):
+                    sync(fd)
+                    # Expire only the fixture clock after staging the new
+                    # receipt, before the exclusive publication of resume.json.
+                    monkeypatch.setattr(time, "time", lambda: wall() + 6)
+
+                monkeypatch.setattr(os, "fsync", delayed_sync)
             recovery.set_result((fresh, "0" * 64 if outcome == "wrong-pin" else fresh_pin))
 
         if outcome == "wrong-pin":
@@ -248,6 +259,7 @@ def test_held_offer_waits_for_operator_evidence(directory, frozen_build, monkeyp
 
     wait_once.assert_called_once()
     assert capacity.read_bytes() == original
+    assert not list(capacity.parent.glob(".review-*"))
     if outcome == "recovered":
         build.assert_called_once_with(brief)
     else:
