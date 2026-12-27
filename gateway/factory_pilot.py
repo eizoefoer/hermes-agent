@@ -1,7 +1,7 @@
 """Owner-only admission and bounded brief. No execution or registration."""
 
 
-def admits_private_build(event, *, owner_id: int | None, authorized: bool) -> bool:
+def admits_private_build(event, *, owner_id: int | None, authorized: bool, result: bool = False) -> bool:
     """Require normal gateway authorization AND a direct owner command.
 
     owner_id must come from trusted operator policy. The sole command selects
@@ -9,6 +9,9 @@ def admits_private_build(event, *, owner_id: int | None, authorized: bool) -> bo
     """
     if authorized is not True or type(owner_id) is not int or owner_id <= 0:
         return False
+    if type(result) is not bool:
+        return False
+    command = "/factory_preview result" if result else "/factory_preview"
     raw = getattr(event, "raw_message", None)
     sender = getattr(raw, "from_user", None)
     chat = getattr(raw, "chat", None)
@@ -27,7 +30,7 @@ def admits_private_build(event, *, owner_id: int | None, authorized: bool) -> bo
         and getattr(raw, "via_bot", None) is None
         and getattr(raw, "edit_date", None) is None
         and getattr(raw, "reply_to_message", None) is None
-        and getattr(raw, "text", None) == getattr(event, "text", None) == "/factory_preview"
+        and getattr(raw, "text", None) == getattr(event, "text", None) == command
     )
 
 
@@ -49,22 +52,39 @@ class PracticeAlreadyReserved(Exception):
 class ReviewChannel:
     """One request on an operator-supplied private stream; no listener or shell."""
 
-    def __init__(self, owner_id, channel):
+    def __init__(self, owner_id, channel, *, result: tuple[bytes, str] | None = None):
         import socket
         if type(owner_id) is not int or owner_id <= 0:
             raise ValueError("operator owner required")
+        if result is not None:
+            from hashlib import sha256
+
+            # Commit to one reviewed (brief, destination) without publishing either.
+            # A fixed-width brief digest keeps the two fields unambiguous.
+            if (type(result) is not tuple or len(result) != 2
+                    or type(result[0]) is not bytes or type(result[1]) is not str
+                    or not result[1].isascii()
+                    or sha256(sha256(result[0]).digest() + result[1].encode("ascii")).hexdigest()
+                    != "3dc7d3f3d011773641e581fa15ff2c0b3a81efa1676449b2260c60133ef75f32"):
+                raise ValueError("unapproved private result")
         if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_STREAM:
             raise ValueError("expected a connected local stream")
+        self._result = result
         channel.getpeername()
         channel.setblocking(False)
         self.owner_id = owner_id
         self._channel = channel
 
+    @property
+    def result(self):
+        return self._result
+
     async def submit_approved_brief(self, brief):
         import asyncio
         import hashlib
 
-        if brief != practice_brief():
+        result = self._result
+        if type(brief) is not bytes or brief != (result[0] if result else practice_brief()):
             raise ValueError("unexpected brief")
         channel, self._channel = self._channel, None
         if channel is None:
@@ -73,7 +93,7 @@ class ReviewChannel:
 
         async def exchange():
             loop = asyncio.get_running_loop()
-            await loop.sock_sendall(channel, brief)
+            await loop.sock_sendall(channel, b"result\n" + brief if result else brief)
             channel.shutdown(1)
             reply = bytearray()
             while len(reply) <= 256:
@@ -85,6 +105,14 @@ class ReviewChannel:
 
         try:
             reply = await asyncio.wait_for(exchange(), timeout=10)
+            if result:
+                # Only the provisioned address may leave the gateway. The reader
+                # confirms both identities and never supplies a destination.
+                url = result[1]
+                digest = url.rsplit("/", 1)[1].encode("ascii")
+                if reply == b"preview " + pin + b" " + digest + b"\n":
+                    return "Private preview. " + url
+                return "No verified preview available."
             assessment = b"02f6e7ca0e05a86ca2c9eca8d7d1f28da416f2fa717ef7d44dcc2d19c433054c"
             if reply == b"staged " + assessment + b"\n":
                 return "Quick Recall scoring page retained privately. Review required. Nothing published."
@@ -96,4 +124,6 @@ class ReviewChannel:
             pass
         finally:
             channel.close()
+        if result:
+            return "No verified preview available."
         return "Could not confirm the practice build. Review the retained evidence. No automatic retry."

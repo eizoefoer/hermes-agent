@@ -3438,7 +3438,7 @@ def _guard_official_docker_root_gateway() -> None:
     sys.exit(1)
 
 
-def run_private_preview_gateway(*, owner_id: int):
+def run_private_preview_gateway(*, owner_id: int, result: tuple[bytes, str] | None = None):
     """Trusted supervisor only. Consume one connected stdin, then seal it off."""
     import socket
     from gateway.factory_pilot import ReviewChannel
@@ -3448,7 +3448,7 @@ def run_private_preview_gateway(*, owner_id: int):
             os.dup2(null.fileno(), 0)
         if channel.get_inheritable():
             raise RuntimeError("review stream must be private")
-        run_gateway(review_channel=ReviewChannel(owner_id, channel))
+        run_gateway(review_channel=ReviewChannel(owner_id, channel, result=result))
 
 
 def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, *, review_channel=None):
@@ -3512,7 +3512,8 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, *,
     # that ships new unit settings won't take effect until the next manual
     # `hermes gateway start/restart` — leaving the gateway vulnerable to
     # the exact failure mode the new settings were meant to prevent.
-    if supports_systemd_services():
+    # An isolated foreground preview must not refresh the ordinary service.
+    if review_channel is None and supports_systemd_services():
         try:
             refresh_systemd_unit_if_needed(system=False)
         except Exception:

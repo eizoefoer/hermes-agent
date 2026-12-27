@@ -14,6 +14,38 @@ def command(uid=42):
 
 
 class PrivateBuildTests(TestCase):
+    def test_result_requires_exact_command_and_existing_controls(self):
+        event = command()
+        event.text = event.raw_message.text = "/factory_preview result"
+        self.assertTrue(admits_private_build(event, owner_id=42, authorized=True, result=True))
+        self.assertFalse(admits_private_build(event, owner_id=42, authorized=True))
+        self.assertFalse(admits_private_build(command(), owner_id=42, authorized=True, result=True))
+
+        for path, value in [
+            ("internal", True), ("source.platform.value", "discord"),
+            ("source.chat_type", "group"), ("source.chat_id", "7"),
+            ("source.user_id", "7"), ("raw_message.chat.id", 7),
+            ("raw_message.chat.type", "supergroup"), ("raw_message.from_user", None),
+            ("raw_message.from_user.is_bot", True), ("raw_message.from_user.id", 7),
+            ("raw_message.forward_origin", True), ("raw_message.via_bot", True),
+            ("raw_message.edit_date", True), ("raw_message.reply_to_message", True),
+            ("raw_message.sender_chat", True), ("raw_message", None),
+            ("raw_message.text", "/factory_preview"), ("text", "/factory_preview result extra"),
+        ]:
+            with self.subTest(path=path):
+                event = obj = command()
+                event.text = event.raw_message.text = "/factory_preview result"
+                *parts, key = path.split(".")
+                for part in parts:
+                    obj = getattr(obj, part)
+                setattr(obj, key, value)
+                self.assertFalse(admits_private_build(event, owner_id=42, authorized=True, result=True))
+
+        event = command()
+        event.text = event.raw_message.text = "/factory_preview result"
+        for owner, authorized in [(7, True), (None, True), (42, False)]:
+            self.assertFalse(admits_private_build(event, owner_id=owner, authorized=authorized, result=True))
+
     def test_requires_both_authorities(self):
         self.assertTrue(admits_private_build(command(), owner_id=42, authorized=True))
         for uid, owner, allowed in [(7, 42, True), (42, None, True), (42, 42, False)]:
@@ -149,6 +181,28 @@ def test_disabled_preview_uses_normal_unknown_command_path():
 
 
 class ChannelTests(TestCase):
+    def test_rejects_unpinned_result_before_socket_io(self):
+        from unittest.mock import Mock
+        from gateway.factory_pilot import ReviewChannel
+
+        url = "https://example.invalid/private"
+        for result in [
+            (b"deliberately unapproved brief", url),
+            (b"deliberately unapproved brief", "http://example.invalid/private"),
+            (b"deliberately unapproved brief", ""),
+            ("not bytes", url), (b"unapproved", None),
+            (b"unapproved",), (b"unapproved", url, "extra"),
+            [b"unapproved", url], "invalid",
+        ]:
+            with self.subTest(result=result):
+                channel = Mock()
+                with self.assertRaises(ValueError):
+                    ReviewChannel(42, channel, result=result)
+                channel.getpeername.assert_not_called()
+                channel.setblocking.assert_not_called()
+                channel.send.assert_not_called()
+                channel.sendall.assert_not_called()
+
     def test_fail_closed(self):
         import asyncio
         import socket
