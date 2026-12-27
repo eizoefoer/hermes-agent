@@ -12,7 +12,7 @@ from hermes_cli import factory_review, private_preview
 from hermes_cli.factory_budget import assess_budget
 from tests.cli.test_factory_armed_build import _request_build, directory
 from tests.cli.test_factory_budget import NOW, receipt
-from tests.cli.test_factory_outcome import _fixture as _generation_files
+from tests.cli.test_factory_outcome import _BATCH, _IMAGE, _fixture as _generation_files
 
 
 def _digest(data):
@@ -402,11 +402,12 @@ def _git_blob_id(content):
     return hashlib.sha1(f"blob {len(content)}\0".encode() + content).hexdigest()
 
 
-def _generated_join(join, *, different_worker_output=False):
+def _generated_join(join, *, different_worker_output=False, files=None):
     run = join.run.with_name("generated")
     run.mkdir(mode=0o700)
     join_path = join.run.rename(run / "join")
-    files = _generation_files()
+    if files is None:
+        files = _generation_files()
     for name, data in files.items():
         path = run / name
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -514,3 +515,146 @@ def test_generated_join_requires_explicit_generation_opt_in(join):
     with pytest.raises(ValueError):
         _run(args, run=args.run / "join", generation_plan_sha256=None)
     assert not list(args.state_dir.iterdir())
+
+
+@pytest.mark.skipif(
+    not hasattr(socket, "SO_PEERCRED") or not hasattr(os, "O_TMPFILE"),
+    reason="requires Linux local peer credentials and anonymous files",
+)
+@pytest.mark.parametrize("scenario", ["ok", "wrong_image", "failed_worker", "host_mount", "executable", "profile_drift"])
+def test_operator_local_generation_joins_once_and_verifies_original_workers(directory, join, scenario):
+    from tests.cli.test_factory_review import _local_inspections
+
+    brief = b'{"task_id":"synthetic"}'
+    brief_pin = _digest(brief)
+    reservation = join.state_dir / brief_pin
+    generated = reservation / "generated"
+    generation_run = generated / "generation"
+    run, review = generated / "join", reservation / "review"
+    image_pin = "0" * 64 if scenario == "wrong_image" else _IMAGE.removeprefix("sha256:")
+
+    joined_plan = json.loads((join.run / "plan.json").read_bytes())
+    result = json.loads((join.run / "result.json").read_bytes())
+    impact = _json(dict(context_files_sha256=joined_plan["context_files_sha256"],
+                        review_plan=result["review_plan"], state="review_required",
+                        live_dispatch_authorized=False))
+    joined_plan.update(brief_sha256=brief_pin, preview_sha256=_digest(impact),
+                       run=str(run), context_path="context.json")
+    (join.run / "plan.json").write_bytes(_json(joined_plan))
+    plan, _ = _worker_plan(joined_plan)
+    pin = _digest(plan)
+    files = _generation_files(with_initial=False)
+    files.update({"plan": plan, "generation/plan.json": plan, "generation/brief.json": brief})
+    batch = json.loads(files[_BATCH])
+    for slot, job in batch["jobs"].items():
+        job["value"].update(task_id=joined_plan["task_id"], plan_sha256=pin)
+        files[f"generation/{slot}/result.json"] = _json(job["value"])
+    if scenario == "failed_worker":
+        batch["jobs"]["right"]["status"] = "error"
+    files[_BATCH] = _json(batch)
+    batch_pin = _digest(files[_BATCH])
+    _local_inspections(files, scenario)
+    evidence = _generated_join(join, files=files)
+    artifacts = {path.name: path.read_bytes() for path in (evidence.run / "join").iterdir()}
+    checkpoint = json.loads(artifacts["result.json"])["checkpoint_sha256"]
+    prepared = ("plan.json", "build.started", "build-batch.json", "left.patch", "right.patch")
+    checks, phases = [], []
+
+    def inspect_local(base, paths):
+        assert base == joined_plan["base"] and paths == ["left.py", "right.py"]
+        image = "sha256:" + image_pin
+        if scenario == "profile_drift":
+            image = "sha256:" + "9" * 64
+        entries = {}
+        for arm in json.loads(plan)["arms"]:
+            mode = "100755" if scenario == "executable" and arm["slot"] == "right" else "100644"
+            data = arm["source"].encode()
+            entries[arm["path"]] = (mode, _git_blob_id(data), data)
+        return image, entries
+
+    def factory(command, *arguments, data=b""):
+        args = tuple(os.fspath(arg) for arg in arguments)
+        if command == "check-context":
+            assert data == brief
+            checks.append("--worker-plan" in args)
+            return plan if checks[-1] else impact
+
+        assert reservation.is_dir()
+        assert checks == [False, True, False, True]
+        target = args[args.index("--run") + 1]
+        if command == "generate-local":
+            phases.append("generate")
+            assert data == brief and target == str(generation_run)
+            assert args[args.index("--plan-sha256") + 1] == pin
+            for name, raw in files.items():
+                if name.startswith("generation/"):
+                    path = generated / name
+                    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    path.write_bytes(raw)
+            return _json(dict(generation_batch_sha256=batch_pin, plan_sha256=pin,
+                              task_id=joined_plan["task_id"], state="review_required",
+                              candidate_executed=False, live_dispatch_authorized=False))
+
+        assert target == str(run)
+        if command == "read-join":
+            phases.append("readback")
+            assert not data and args[args.index("--result-sha256") + 1] == evidence.join_sha256
+            return artifacts["joined.patch"]
+        assert command == "build-join" and data == brief and "--from-brief" in args
+        assert "--units" not in args and "--expect-tree" not in args
+        assert args[args.index("--retained-run") + 1] == str(generation_run)
+        assert args[args.index("--generation-batch-sha256") + 1] == batch_pin
+        if "--prepare-only" in args:
+            phases.append("prepare")
+            run.mkdir(mode=0o700)
+            for name in prepared:
+                (run / name).write_bytes(artifacts[name])
+            return _json(dict(state="awaiting_join", live_dispatch_authorized=False,
+                              checkpoint_sha256=checkpoint))
+        phases.append("resume")
+        assert args[args.index("--resume-sha256") + 1] == checkpoint
+        for name in ("join.started", "joined.patch", "result.json"):
+            (run / name).write_bytes(artifacts[name])
+        return artifacts["result.json"]
+
+    with ThreadPoolExecutor(1) as executor:
+        def submit():
+            return executor.submit(
+                private_preview.serve_planned_join, directory, join.state_dir,
+                gateway_pid=os.getpid(), brief=brief, plan=plan, plan_sha256=pin,
+                units=None, expected_tree=None, context_sha256=joined_plan["context_sha256"],
+                local_image_sha256=image_pin, factory=factory, inspect_local=inspect_local, timeout=5,
+            )
+
+        operation = submit()
+        if scenario in ("executable", "profile_drift"):
+            with pytest.raises(ValueError):
+                operation.result(timeout=3)
+            assert not reservation.exists() and not list(directory.iterdir()) and not phases
+            return
+        _request_build(directory, operation, pin, "accepted")
+        if scenario == "ok":
+            verdict = operation.result(timeout=5)
+            outcome = verdict["outcome"]
+            assert verdict["phase"] == "review_required"
+            assert outcome["kind"] == "generated_join"
+            assert outcome["candidate_executed"] is outcome["tests_executed"] is False
+            assert outcome["generation"]["batch_sha256"] == batch_pin
+            assert (generated / "plan").read_bytes() == plan
+            assert set(verdict["local_execution"]) == {"left", "right"}
+            for slot, worker in verdict["local_execution"].items():
+                assert worker["image"] == _IMAGE
+                assert worker["output_sha256"] == _digest(files[f"generation/{slot}/generation.stdout"])
+            receipt_path = review / f"{_digest(artifacts['plan.json'])}.json"
+            assert _digest(receipt_path.read_bytes()) == verdict["receipt_sha256"]
+            expected_phases = ["generate", "prepare", "resume", "readback"]
+        else:
+            with pytest.raises(ValueError):
+                operation.result(timeout=5)
+            assert not list(review.glob("*.json"))
+            expected_phases = ["generate"]
+
+        operation = submit()
+        _request_build(directory, operation, pin, "reserved")
+        assert operation.result(timeout=5) is False
+        assert phases == expected_phases

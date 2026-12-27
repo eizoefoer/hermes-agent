@@ -294,7 +294,7 @@ def _save(directory, name, prior, encoded, *, can_create=None):
     return True
 
 
-def run(args, *, now):
+def run(args, *, now, expected_generation=None):
     """Recheck inputs on every read and serialize same-state operator handoff."""
     get_effective_uid = getattr(os, "geteuid", None)
     if get_effective_uid is None or os.name != "posix":
@@ -319,6 +319,11 @@ def run(args, *, now):
         if worker_files is not None:
             require(args.action in {"review", "status"} and args.manifest_sha256 is not None)
         outcome, compare, read = collect(args, inputs, worker_files=worker_files)
+        if expected_generation is not None:
+            # The foreground operator verified the image and both invocations
+            # before assembly. Bind this write to that exact evidence snapshot.
+            require(args.action == "review" and outcome["kind"] == "generated_join")
+            require(_encode(outcome["generation"]) == _encode(expected_generation))
         lineage = _build_lineage(args, inputs)
         image_pin = getattr(args, "local_image_sha256", None)
         if image_pin is not None:
