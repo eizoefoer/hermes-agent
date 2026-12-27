@@ -346,7 +346,11 @@ _apply_profile_override()
 from hermes_cli.config import get_hermes_home
 from hermes_cli.env_loader import load_hermes_dotenv
 
-load_hermes_dotenv(project_env=PROJECT_ROOT / ".env")
+# The offline Factory reads only explicit evidence. Even --help must
+# not repair a user's dotenv file, fetch external secrets or start logging.
+_OFFLINE_FACTORY = sys.argv[1:2] == ["factory"]
+if not _OFFLINE_FACTORY:
+    load_hermes_dotenv(project_env=PROJECT_ROOT / ".env")
 
 # Bridge security.redact_secrets from config.yaml → HERMES_REDACT_SECRETS env
 # var BEFORE hermes_logging imports agent.redact (which snapshots the flag at
@@ -362,7 +366,7 @@ try:
     import yaml as _yaml_early
 
     _cfg_path = get_hermes_home() / "config.yaml"
-    if _cfg_path.exists():
+    if not _OFFLINE_FACTORY and _cfg_path.exists():
         with open(_cfg_path, encoding="utf-8") as _f:
             _early_cfg_raw = _yaml_early.safe_load(_f) or {}
         if "HERMES_REDACT_SECRETS" not in os.environ:
@@ -379,23 +383,24 @@ try:
 except Exception:
     pass  # best-effort — redaction stays at default (enabled) on config errors
 
-# Initialize centralized file logging early — all `hermes` subcommands
-# (chat, setup, gateway, config, etc.) write to agent.log + errors.log.
-# Dashboard entrypoints bootstrap with GUI mode so gui.log is always present
-# during GUI testing, including pre-dispatch startup failures.
-try:
-    from hermes_logging import setup_logging as _setup_logging
+if not _OFFLINE_FACTORY:
+    # Initialize centralized file logging early — all `hermes` subcommands
+    # (chat, setup, gateway, config, etc.) write to agent.log + errors.log.
+    # Dashboard entrypoints bootstrap with GUI mode so gui.log is always present
+    # during GUI testing, including pre-dispatch startup failures.
+    try:
+        from hermes_logging import setup_logging as _setup_logging
 
-    _setup_logging(
-        mode=(
-            "gui"
-            if next((arg for arg in sys.argv[1:] if not arg.startswith("-")), "")
-            in {"dashboard", "gui", "desktop"}
-            else "cli"
+        _setup_logging(
+            mode=(
+                "gui"
+                if next((arg for arg in sys.argv[1:] if not arg.startswith("-")), "")
+                in {"dashboard", "gui", "desktop"}
+                else "cli"
+            )
         )
-    )
-except Exception:
-    pass  # best-effort — don't crash the CLI if logging setup fails
+    except Exception:
+        pass  # best-effort — don't crash the CLI if logging setup fails
 
 # Apply IPv4 preference early, before any HTTP clients are created.
 # We already determined whether to force IPv4 from the raw yaml read above —
@@ -11419,6 +11424,57 @@ def cmd_completion(args, parser=None):
         print(generate_bash(parser))
 
 
+def _add_factory_arguments(factory_parser):
+    factory_parser.add_argument("action", choices=["review", "status", "preview", "follow-up", "resume", "prioritize", "rollback"],
+                                help="Review, inspect, stage a private preview or follow-up brief, resume a hold or change review order")
+    factory_parser.add_argument("--run", required=True, type=Path, help="Read-only correction, commit join or generated run directory")
+    evidence = factory_parser.add_mutually_exclusive_group(required=True)
+    evidence.add_argument("--manifest-sha256", help="Independent pin of a correction's verified-inputs.sha256")
+    evidence.add_argument("--join-sha256", help="Independent pin of an offline join's result.json (review/status/resume)")
+    factory_parser.add_argument(
+        "--generation-plan-sha256",
+        help="For a generated pair, pin RUN/plan and use --join-sha256 for RUN/join/result.json",
+    )
+    factory_parser.add_argument("--state-dir", required=True, type=Path, help="Separate existing private directory (0700)")
+    factory_parser.add_argument("--expect-sha256", help="Last returned receipt_sha256 (required after review)")
+    factory_parser.add_argument("--quota", type=Path, help="Optional paired Plus receipt for a budget-gated handoff")
+    factory_parser.add_argument("--quota-sha256", help="Independent pin of --quota")
+    factory_parser.add_argument("--previous-quota", type=Path, help="Original blocking receipt, only for resume")
+    factory_parser.add_argument("--worker-plan", type=Path, help="Original admitted worker plan for join status")
+    factory_parser.add_argument("--build-claim", type=Path, help="Claimed capacity.json or resume.json beside its hold")
+    factory_parser.add_argument("--build-claim-sha256", help="Independent claim pin. Supply all three for read-only lineage")
+    factory_parser.add_argument(
+        "--require-worker-files", action="store_true",
+        help="Require both original files to match their worker outputs (function-v1 correction review/status)",
+    )
+    factory_parser.add_argument(
+        "--generated-review-sha256",
+        help="Trace a correction to its original generated review in the same private state (status, preview or follow-up)",
+    )
+    factory_parser.add_argument("--local-image-sha256", help="Match both CPU workers to a verified image digest (status, preview or follow-up)")
+    factory_parser.add_argument(
+        "--page-sha256",
+        help="Preview or follow-up. Independently reviewed HTML digest. Requires the correction manifest, current and "
+             "generated review pins and local image digest. Saves <brief digest>.html in the private state directory "
+             "without opening it or publishing it.",
+    )
+    follow = factory_parser.add_argument_group(
+        "Prepare a private follow-up brief for human review",
+        "Use follow-up with the same pins and staged page as preview. Supply both files with mode 0600 "
+        "in private directories (0700). Only the two original assignments are reused. No worker starts.",
+    )
+    follow.add_argument("--feedback", type=Path, help="Saved Factory feedback named <original brief digest>.json")
+    follow.add_argument("--instructions", type=Path, help="Operator JSON with feedback_sha256 and new left and right instructions")
+    observed = factory_parser.add_argument_group(
+        "Optional operator observation for status on a generated join with one selected test",
+        "Supply all four together. Use independent pins. This reads files as data and cannot attest who ran the test.",
+    )
+    observed.add_argument("--execution", type=Path, help="Original read-join --capture-test JSON")
+    observed.add_argument("--execution-sha256", help="Pin of the original execution receipt")
+    observed.add_argument("--selected-test-file", type=Path, help="Exact selected test from the trusted base")
+    observed.add_argument("--selected-test-sha256", help="Independent digest of that test")
+
+
 def cmd_factory(args):
     from hermes_cli.factory_review import command
 
@@ -11784,6 +11840,17 @@ def _try_termux_fast_tui_launch() -> bool:
 
 def main():
     """Main entry point for hermes CLI."""
+    if sys.argv[1:2] == ["factory"]:
+        # Use the same argument contract without starting any agent or
+        # container. Never run a container-managed operator's work on the host.
+        from hermes_cli.config import get_container_exec_info
+
+        parser = argparse.ArgumentParser(prog="hermes factory", allow_abbrev=False)
+        _add_factory_arguments(parser)
+        if get_container_exec_info():
+            parser.error("run hermes factory inside the configured container")
+        return cmd_factory(parser.parse_args(sys.argv[2:]))
+
     # Cosmetic: make the process show up as 'hermes' instead of 'python3.11'
     # in ps/top/htop.  Non-fatal — just a nicer UX.
     _set_process_title()
@@ -14865,54 +14932,7 @@ Examples:
         "factory", help="Verify a retained two-worker build or correction for private review",
         description="Review a private Factory export offline. No dispatch, code execution or promotion.",
     )
-    factory_parser.add_argument("action", choices=["review", "status", "preview", "follow-up", "resume", "prioritize", "rollback"],
-                                help="Review, inspect, stage a private preview or follow-up brief, resume a hold or change review order")
-    factory_parser.add_argument("--run", required=True, type=Path, help="Read-only correction, commit join or generated run directory")
-    evidence = factory_parser.add_mutually_exclusive_group(required=True)
-    evidence.add_argument("--manifest-sha256", help="Independent pin of a correction's verified-inputs.sha256")
-    evidence.add_argument("--join-sha256", help="Independent pin of an offline join's result.json (review/status/resume)")
-    factory_parser.add_argument(
-        "--generation-plan-sha256",
-        help="For a generated pair, pin RUN/plan and use --join-sha256 for RUN/join/result.json",
-    )
-    factory_parser.add_argument("--state-dir", required=True, type=Path, help="Separate existing private directory (0700)")
-    factory_parser.add_argument("--expect-sha256", help="Last returned receipt_sha256 (required after review)")
-    factory_parser.add_argument("--quota", type=Path, help="Optional paired Plus receipt for a budget-gated handoff")
-    factory_parser.add_argument("--quota-sha256", help="Independent pin of --quota")
-    factory_parser.add_argument("--previous-quota", type=Path, help="Original blocking receipt, only for resume")
-    factory_parser.add_argument("--worker-plan", type=Path, help="Original admitted worker plan for join status")
-    factory_parser.add_argument("--build-claim", type=Path, help="Claimed capacity.json or resume.json beside its hold")
-    factory_parser.add_argument("--build-claim-sha256", help="Independent claim pin. Supply all three for read-only lineage")
-    factory_parser.add_argument(
-        "--require-worker-files", action="store_true",
-        help="Require both original files to match their worker outputs (function-v1 correction review/status)",
-    )
-    factory_parser.add_argument(
-        "--generated-review-sha256",
-        help="Trace a correction to its original generated review in the same private state (status, preview or follow-up)",
-    )
-    factory_parser.add_argument("--local-image-sha256", help="Match both CPU workers to a verified image digest (status, preview or follow-up)")
-    factory_parser.add_argument(
-        "--page-sha256",
-        help="Preview or follow-up. Independently reviewed HTML digest. Requires the correction manifest, current and "
-             "generated review pins and local image digest. Saves <brief digest>.html in the private state directory "
-             "without opening it or publishing it.",
-    )
-    follow = factory_parser.add_argument_group(
-        "Prepare a private follow-up brief for human review",
-        "Use follow-up with the same pins and staged page as preview. Supply both files with mode 0600 "
-        "in private directories (0700). Only the two original assignments are reused. No worker starts.",
-    )
-    follow.add_argument("--feedback", type=Path, help="Saved Factory feedback named <original brief digest>.json")
-    follow.add_argument("--instructions", type=Path, help="Operator JSON with feedback_sha256 and new left and right instructions")
-    observed = factory_parser.add_argument_group(
-        "Optional operator observation for status on a generated join with one selected test",
-        "Supply all four together. Use independent pins. This reads files as data and cannot attest who ran the test.",
-    )
-    observed.add_argument("--execution", type=Path, help="Original read-join --capture-test JSON")
-    observed.add_argument("--execution-sha256", help="Pin of the original execution receipt")
-    observed.add_argument("--selected-test-file", type=Path, help="Exact selected test from the trusted base")
-    observed.add_argument("--selected-test-sha256", help="Independent digest of that test")
+    _add_factory_arguments(factory_parser)
     factory_parser.set_defaults(func=cmd_factory)
 
     # =========================================================================
