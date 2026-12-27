@@ -1,18 +1,22 @@
 """Offline coverage of the foreground receiver using synthetic local peers."""
 
+import json
 import os
 import socket
 import stat
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
+from hermes_cli import private_preview
 from hermes_cli.private_preview import serve_planned_build
+from tests.cli.test_factory_budget import NOW, pinned, receipt
+from tests.cli.test_factory_build_capacity import ACCOUNT, RECOVERED_AT, RESET_AT
 from tests.gateway.test_factory_owner_build import frozen_build
 
 
@@ -29,11 +33,11 @@ def directory():
         yield Path(directory).resolve()
 
 
-def _serve(directory, frozen_build, build, *, gateway_pid=None, timeout=5):
+def _serve(directory, frozen_build, build, *, gateway_pid=None, timeout=5, **options):
     state, brief, plan, pin = frozen_build
     return serve_planned_build(
         directory, state, gateway_pid=os.getpid() if gateway_pid is None else gateway_pid,
-        brief=brief, plan=plan, plan_sha256=pin, build=build, timeout=timeout,
+        brief=brief, plan=plan, plan_sha256=pin, build=build, timeout=timeout, **options,
     )
 
 
@@ -51,6 +55,16 @@ def _wait_for_offer(directory, operation):
 def _connect(client, directory):
     client.settimeout(5)
     client.connect(str(directory / "request.sock"))
+
+
+def _request_build(directory, operation, pin, status):
+    _wait_for_offer(directory, operation)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        _connect(client, directory)
+        client.sendall(f"build {pin}\n".encode("ascii"))
+        client.shutdown(socket.SHUT_WR)
+        with client.makefile("rb") as response:
+            assert response.read() == f"{status} {pin}\n".encode("ascii")
 
 
 def test_one_offer(directory, frozen_build):
@@ -176,4 +190,112 @@ def test_existing_entry(directory, frozen_build, name):
     assert list(directory.iterdir()) == [existing]
     assert os.readlink(existing) == "untouched"
     assert list(state.iterdir()) == []
+    build.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["recovered", "wrong-pin", "cancelled", "timeout", "expired-during-write"])
+def test_held_offer_waits_for_operator_evidence(directory, frozen_build, monkeypatch, outcome):
+    state, brief, _, pin = frozen_build
+    capacity = state / sha256(brief).hexdigest() / "capacity.json"
+    resumed = capacity.with_name("resume.json")
+    quota, quota_pin = pinned(receipt(
+        account_id=ACCOUNT, five_hour=80, five_hour_reset=int(RESET_AT.timestamp()),
+    ))
+    monkeypatch.setattr(private_preview, "_budget_now", lambda: NOW)
+    recovery = Future()
+    wait_for_result = recovery.result
+
+    def wait(timeout):
+        assert 0 < timeout < 5
+        assert list(directory.iterdir()) == []
+        assert capacity.is_file()
+        return wait_for_result(timeout=0 if outcome == "timeout" else timeout)
+
+    wait_once = Mock(side_effect=wait)
+    monkeypatch.setattr(recovery, "result", wait_once)
+
+    def verify_build(approved):
+        assert json.loads(resumed.read_bytes())["resumed_from"] == sha256(original).hexdigest()
+        assert list(directory.iterdir()) == []
+
+    build = Mock(side_effect=verify_build)
+    with ThreadPoolExecutor(1) as executor:
+        operation = executor.submit(
+            _serve, directory, frozen_build, build,
+            quota=quota, quota_sha256=quota_pin, recovery=recovery,
+        )
+        _request_build(directory, operation, pin, "held")
+        assert list(directory.iterdir()) == []
+        original = capacity.read_bytes()
+        assert json.loads(original)["phase"] == "waiting_for_capacity"
+        assert not resumed.exists()
+        build.assert_not_called()
+        if outcome != "timeout":
+            assert not operation.done()
+
+        if outcome == "cancelled":
+            assert recovery.cancel()
+        elif outcome != "timeout":
+            monkeypatch.setattr(private_preview, "_budget_now", lambda: RECOVERED_AT)
+            fresh, fresh_pin = pinned(receipt(sample=RECOVERED_AT, account_id=ACCOUNT))
+            if outcome == "expired-during-write":
+                sync = os.fsync
+                wall = time.time
+
+                def delayed_sync(fd):
+                    sync(fd)
+                    # Expire only the fixture clock after staging the new
+                    # receipt, before the exclusive publication of resume.json.
+                    monkeypatch.setattr(time, "time", lambda: wall() + 6)
+
+                monkeypatch.setattr(os, "fsync", delayed_sync)
+            recovery.set_result((fresh, "0" * 64 if outcome == "wrong-pin" else fresh_pin))
+
+        if outcome == "wrong-pin":
+            with pytest.raises(ValueError):
+                operation.result(timeout=5)
+        else:
+            assert operation.result(timeout=5) is (True if outcome == "recovered" else None)
+
+    wait_once.assert_called_once()
+    assert capacity.read_bytes() == original
+    assert not list(capacity.parent.glob(".review-*"))
+    if outcome == "recovered":
+        build.assert_called_once_with(brief)
+    else:
+        assert not resumed.exists()
+        build.assert_not_called()
+
+
+def test_ready_and_duplicate_do_not_wait_for_recovery(directory, frozen_build, monkeypatch):
+    state, brief, _, pin = frozen_build
+    monkeypatch.setattr(private_preview, "_budget_now", lambda: NOW)
+    recovery = Future()
+    wait = Mock(wraps=recovery.result)
+    monkeypatch.setattr(recovery, "result", wait)
+    build = Mock()
+
+    for status, expected, five_hour in [("accepted", True, 20), ("reserved", False, 80)]:
+        quota, quota_pin = pinned(receipt(account_id=ACCOUNT, five_hour=five_hour))
+        with ThreadPoolExecutor(1) as executor:
+            operation = executor.submit(
+                _serve, directory, frozen_build, build,
+                quota=quota, quota_sha256=quota_pin, recovery=recovery,
+            )
+            _request_build(directory, operation, pin, status)
+            assert operation.result(timeout=5) is expected
+
+    wait.assert_not_called()
+    assert not recovery.done()
+    assert list(directory.iterdir()) == []
+    assert not (state / sha256(brief).hexdigest() / "resume.json").exists()
+    build.assert_called_once_with(brief)
+
+
+def test_recovery_without_quota_fails_before_offer(directory, frozen_build):
+    state, _, _, _ = frozen_build
+    build = Mock()
+    with pytest.raises(ValueError):
+        _serve(directory, frozen_build, build, recovery=Future())
+    assert list(directory.iterdir()) == list(state.iterdir()) == []
     build.assert_not_called()
