@@ -1,0 +1,204 @@
+from argparse import Namespace
+from datetime import timedelta
+import json
+
+import pytest
+
+from hermes_cli import factory_review
+from tests.cli.test_factory_budget import NOW, receipt
+from tests.cli.test_factory_outcome import _BATCH, _digest, _encode, _fixture
+
+
+FIRST = "test_example.ExampleTests.test_first"
+SECOND = "test_example.ExampleTests.test_second"
+
+
+def _transcript(*, failed):
+    result = "FAIL" if failed else "ok"
+    lines = [f"test_first ({FIRST}) ... ok", f"test_second ({SECOND}) ... {result}", ""]
+    if failed:
+        lines += ["=" * 70, f"FAIL: test_second ({SECOND})", "-" * 70,
+                  "AssertionError: synthetic failure", ""]
+    lines += ["-" * 70, "Ran 2 tests in 0.001s", "",
+              "FAILED (failures=1)" if failed else "OK", ""]
+    return "\n".join(lines).encode()
+
+
+@pytest.fixture
+def command(tmp_path):
+    files = _fixture()
+    workers = {}
+    for slot in ("left", "right"):
+        inspected = json.loads(files[f"generation/{slot}/generation.after.json"])[0]
+        generated = json.loads(files[f"generation/{slot}/result.json"])
+        workers[slot] = dict(
+            container=inspected["Id"], image=inspected["Image"],
+            output_sha256=generated["output_sha256"], seconds=generated["seconds"],
+            **{name: inspected["State"][name] for name in ("StartedAt", "FinishedAt", "ExitCode")},
+        )
+    files["workers.json"] = _encode({"jobs": workers})
+    unchanged_suite = b"# synthetic frozen suite\n"
+    apps = {"left.py": b"# original left\n", "right.py": b"# original right\n",
+            "test_example.py": unchanged_suite}
+    corrected = {**apps, "left.py": b"# corrected left\n"}
+    files.update({f"app/{name}": content for name, content in apps.items()})
+    files.update({f"correction/app/{name}": content for name, content in corrected.items()})
+    files.update({
+        "join/joined.patch": b"synthetic original patch\n",
+        "correction/join/joined.patch": b"synthetic corrected patch\n",
+        "correction/brief.json": _encode({"instruction": "Correct the left output."}),
+        "frozen.sha256": f"{_digest(unchanged_suite)}  fixture/seed/test_example.py\n".encode(),
+        "initial-tests.log": _transcript(failed=True),
+        "initial-tests.exit": b"1\n",
+        "tests.log": _transcript(failed=False),
+        "tests.exit": b"0\n",
+    })
+    offline = dict(candidate_executed=False, tests_executed=False)
+    joined = dict(
+        task_id="synthetic-task", base="b" * 40, brief_sha256="c" * 64,
+        generation_batch_sha256=_digest(files[_BATCH]),
+        context_files_sha256={name: _digest(content) for name, content in apps.items()},
+        assignments={"left": ["left.py"], "right": ["right.py"]},
+        review_plan={"tests": {"selected": ["test_example.py"], "full_suite": False, "unmapped": []}},
+        patch_sha256=_digest(files["join/joined.patch"]), state="review_required",
+        live_dispatch_authorized=False, **offline,
+    )
+    files["joined.json"] = _encode(joined)
+    files["correction/joined.json"] = _encode(dict(
+        joined, patch_sha256=_digest(files["correction/join/joined.patch"]),
+        brief_sha256=_digest(files["correction/brief.json"]),
+    ))
+    original_refs = ["plan", "joined.json", "join/joined.patch", *(f"app/{name}" for name in apps),
+                     *(f"generation/{slot}/generation.stdout" for slot in joined["assignments"])]
+    files["initial-review.json"] = _encode(dict(
+        sha256={name: _digest(files[name]) for name in original_refs}, **offline,
+    ))
+    files["source-review.json"] = _encode(dict(
+        verdict="advisory_static_source_pass", issues=[], approval_authority=False,
+        live_dispatch_authorized=False, patch_sha256=_digest(files["correction/join/joined.patch"]),
+        app_sha256={name: _digest(content) for name, content in corrected.items()},
+    ))
+
+    manifest = "".join(f"{_digest(content)}  {name}\n" for name, content in sorted(files.items()))
+    files["verified-inputs.sha256"] = manifest.encode()
+    run = tmp_path / "run"
+    for name, content in files.items():
+        path = run / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(mode=0o700)
+    return Namespace(
+        action="review", run=run, state_dir=state_dir,
+        manifest_sha256=_digest(files["verified-inputs.sha256"]), quota=None,
+        quota_sha256=None, previous_quota=None, expect_sha256=None,
+    )
+
+
+def _run(command, action="review", *, now=NOW, **overrides):
+    return factory_review.run(Namespace(**dict(vars(command), action=action, **overrides)), now=now)
+
+
+def test_review_priority_and_rollback_require_the_current_receipt(command):
+    reviewed = _run(command)
+    original_sha256 = reviewed["receipt_sha256"]
+    assert reviewed["phase"] == "review_required"
+    assert reviewed["live_dispatch_authorized"] is False
+    assert reviewed["order"] == [FIRST, SECOND]
+    assert _run(command)["receipt_sha256"] == original_sha256
+
+    with pytest.raises(ValueError):
+        _run(command, "prioritize")
+    prioritized = _run(command, "prioritize", expect_sha256=original_sha256)
+    assert prioritized["phase"] == "prioritized"
+    assert prioritized["order"] == [SECOND, FIRST]
+    assert prioritized["receipt_sha256"] != original_sha256
+
+    with pytest.raises(ValueError):
+        _run(command, "rollback", expect_sha256=original_sha256)
+    status = _run(command, "status", expect_sha256=prioritized["receipt_sha256"])
+    assert status["order"] == prioritized["order"]
+    rolled_back = _run(command, "rollback", expect_sha256=prioritized["receipt_sha256"])
+    assert rolled_back["phase"] == "rolled_back"
+    assert rolled_back["order"] == reviewed["order"]
+    status = _run(command, "status", expect_sha256=rolled_back["receipt_sha256"])
+    assert status["order"] == reviewed["order"]
+
+
+def test_quota_rollover_resumes_waiting_review_only_once(command, tmp_path):
+    previous_at = NOW - timedelta(minutes=10)
+    previous_quota = tmp_path / "blocking.json"
+    blocking = _encode(receipt(
+        sample=previous_at, account_id="test-account", five_hour=100, five_hour_reset=int(NOW.timestamp()) - 60,
+    ))
+    previous_quota.write_bytes(blocking)
+    waiting = _run(command, now=previous_at, quota=previous_quota, quota_sha256=_digest(blocking))
+    assert waiting["phase"] == "waiting_for_capacity"
+    assert waiting["order"] == []
+
+    quota = tmp_path / "recovered.json"
+    recovered = _encode(receipt(account_id="test-account"))
+    quota.write_bytes(recovered)
+    resume = dict(quota=quota, quota_sha256=_digest(recovered), previous_quota=previous_quota)
+    with pytest.raises(ValueError):
+        _run(command, "resume", **resume)
+    previous_quota.write_bytes(blocking + b"\n")
+    with pytest.raises(ValueError):
+        _run(command, "resume", expect_sha256=waiting["receipt_sha256"], **resume)
+    previous_quota.write_bytes(blocking)
+    resumed = _run(command, "resume", expect_sha256=waiting["receipt_sha256"], **resume)
+    assert resumed["phase"] == "review_required"
+    assert resumed["order"] == [FIRST, SECOND]
+
+    for pin in (waiting["receipt_sha256"], resumed["receipt_sha256"]):
+        with pytest.raises(ValueError):
+            _run(command, "resume", expect_sha256=pin, **resume)
+    status = _run(command, "status", expect_sha256=resumed["receipt_sha256"])
+    assert status["phase"] == "review_required"
+
+
+def test_rejects_a_wrong_manifest_pin_and_tampered_pinned_evidence(command):
+    with pytest.raises(ValueError):
+        _run(command, manifest_sha256="0" * 64)
+    reviewed = _run(command)
+    transcript = command.run / "tests.log"
+    transcript.write_bytes(transcript.read_bytes() + b"\n")
+    with pytest.raises(ValueError):
+        _run(command, "prioritize", expect_sha256=reviewed["receipt_sha256"])
+
+
+def test_unpinned_replay_cannot_bless_a_forged_phase(command):
+    _run(command)
+    target, = command.state_dir.iterdir()
+    forged = dict(json.loads(target.read_bytes()), phase="prioritized")
+    target.write_bytes(factory_review._encode(forged))
+    with pytest.raises(ValueError):
+        _run(command)
+    assert target.read_bytes() == factory_review._encode(forged)
+
+
+def test_inspection_drift_is_detected_even_for_unsealed_fields(command):
+    reviewed = _run(command)
+    inspection = command.run / "generation/left/generation.after.json"
+    inspection.write_bytes(inspection.read_bytes() + b"\n")
+    with pytest.raises(ValueError):
+        _run(command, "status", expect_sha256=reviewed["receipt_sha256"])
+    with pytest.raises(ValueError):
+        _run(command)
+
+
+def test_refuses_symlinked_ancestor_before_writing(command, tmp_path):
+    other = tmp_path / "other"
+    other.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises((OSError, ValueError)):
+        _run(command, state_dir=other / "state")
+    assert not list(command.state_dir.iterdir())
+
+
+def test_without_effective_uid_refuses_before_writing(command, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.delattr(factory_review.os, "geteuid", raising=False)
+        with pytest.raises(ValueError, match="POSIX"):
+            _run(command)
+    assert not list(command.state_dir.iterdir())
