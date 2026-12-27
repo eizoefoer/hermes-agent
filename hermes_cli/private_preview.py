@@ -272,3 +272,93 @@ def run_connected_preview(state, *, owner_id, reviewer):
         if gateway.returncode:
             raise RuntimeError("gateway failed")
         return outcome
+
+
+def _reserve_planned_build(state, brief_pin):
+    state = Path(state)
+    if not state.is_absolute() or state.resolve(strict=True) != state:
+        raise ValueError("private delivery root required")
+    fd = os.open(state, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not hasattr(os, "geteuid") or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("private delivery root required")
+        try:
+            os.mkdir(brief_pin, mode=0o700, dir_fd=fd)
+            accepted = True
+        except FileExistsError:
+            accepted = False
+        # A concurrent request may have just created an existing slot.
+        os.fsync(fd)
+        return accepted
+    finally:
+        os.close(fd)
+
+
+def deliver_planned_build(peer, state, *, brief: bytes, plan: bytes, plan_sha256: str, build):
+    """Admit one offline build on a connected stream from the local supervisor.
+
+    The operator must separately authorize and supply the frozen brief, plan,
+    pin, and trusted callback. The callback must recheck the actual plan and
+    impact with the planner before dispatching. The reply reports reservation
+    only. This function closes the stream. The supervisor owns the callback's
+    execution limits.
+    """
+    import socket
+    import time
+
+    from hermes_cli.factory_comparison import digest, document
+    from hermes_cli.factory_outcome import _arms
+
+    if (not isinstance(peer, socket.socket) or peer.family != socket.AF_UNIX
+            or peer.type != socket.SOCK_STREAM):
+        raise ValueError("connected local stream required")
+    with peer:
+        peer.getpeername()
+        if (type(brief) is not bytes or not 0 < len(brief) <= 65536
+                # Two 32 KiB sources can expand to six JSON bytes per source byte.
+                or type(plan) is not bytes or not 0 < len(plan) <= 512 * 1024
+                or not callable(build)
+                or type(plan_sha256) is not str or digest(plan) != plan_sha256):
+            raise ValueError("expected an operator-pinned build")
+        planned = document(plan)
+        arms = _arms(planned)
+        brief_pin = digest(brief)
+        budget = planned.get("budget")
+        if (any(arm["brief_sha256"] != brief_pin for arm in arms.values())
+                or not isinstance(budget, dict) or budget.keys() - {"generation", "output_repair"}
+                or type(budget.get("generation")) is not int or budget["generation"] != 2):
+            raise ValueError("unexpected brief or generation budget")
+        if "output_repair" in budget and (
+                type(budget["output_repair"]) is not int or budget["output_repair"] != 1):
+            raise ValueError("unexpected output repair budget")
+
+        pin = plan_sha256.encode("ascii")
+        expected = b"build " + pin + b"\n"
+        # Leave room for the operator's 15-minute admission window to open
+        # and expire. Once bytes arrive, the framing deadline stays short.
+        peer.settimeout(910)
+        request = bytearray(peer.recv(len(expected) + 1))
+        deadline = time.monotonic() + 5
+        while request and len(request) <= len(expected):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("build admission expired")
+            peer.settimeout(remaining)
+            part = peer.recv(len(expected) + 1 - len(request))
+            if not part:
+                break
+            request.extend(part)
+        if request != expected:
+            raise ValueError("invalid build request")
+        accepted = _reserve_planned_build(state, brief_pin)
+        try:
+            peer.settimeout(5)
+            peer.sendall((b"accepted " if accepted else b"reserved ") + pin + b"\n")
+            peer.shutdown(socket.SHUT_WR)
+        finally:
+            # The durable reservation commits the request. Losing the reply
+            # must neither suppress the callback nor permit another attempt.
+            if accepted:
+                build(brief)
+    return accepted

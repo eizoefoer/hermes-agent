@@ -1,4 +1,4 @@
-"""Local handoff for an independently pinned, corrected Factory run.
+"""Local handoff for an independently pinned Factory correction or original commit join.
 
 No live worker, candidate, shell, or provider is started here. The only writable
 object is the operator's private review file. Its pin protects transitions, not
@@ -15,7 +15,7 @@ from contextlib import contextmanager
 
 from hermes_cli.factory_budget import assess_budget
 from hermes_cli.factory_comparison import checked_inputs, compare_correction, digest, document, require
-from hermes_cli.factory_outcome import verify_outcome
+from hermes_cli.factory_outcome import verify_join, verify_outcome
 
 
 @contextmanager
@@ -58,6 +58,18 @@ def collect(args, root):
         if name not in data:
             data[name] = _read(Path(name), parent=root)
         return data[name]
+
+    # A first join has no behavioural verdict or lesson. Never infer this
+    # format from a missing or failed correction manifest.
+    join_pin = getattr(args, "join_sha256", None)
+    require((join_pin is None) != (args.manifest_sha256 is None))
+    if join_pin is not None:
+        require(args.action in {"review", "status", "resume"})
+        require(set(os.listdir(root)) == {
+            "plan.json", "build.started", "build-batch.json", "left.patch", "right.patch",
+            "join.started", "joined.patch", "result.json",
+        })
+        return verify_join(read, result_sha256=join_pin), lambda: None
 
     checked = checked_inputs(read, args.manifest_sha256)
     batch = document(checked("joined.json"))["generation_batch_sha256"]
@@ -104,16 +116,20 @@ def _encode(obj):
 
 def _transition(args, now, outcome, compare, old):
     action = args.action
+    joined = getattr(args, "join_sha256", None) is not None
+    identity = {"join_sha256": args.join_sha256} if joined else {"manifest_sha256": args.manifest_sha256}
     if action == "review" and old is None:
         budget = _quota(args, now)
         held = budget is not None and budget["decision"] == "hold"
-        return dict(manifest_sha256=args.manifest_sha256, outcome=outcome, budget=budget,
+        return dict(**identity, outcome=outcome, budget=budget,
                     phase="waiting_for_capacity" if held else "review_required",
                     comparison=None if held else compare(), live_dispatch_authorized=False,
                     state="review_required")
-    require(old is not None and old["manifest_sha256"] == args.manifest_sha256
+    require(old is not None and identity.items() <= old.items()
             and old["outcome"] == outcome and old["state"] == "review_required"
             and old["live_dispatch_authorized"] is False)
+    if joined:
+        require(old["phase"] in {"waiting_for_capacity", "review_required"})
     if old["phase"] == "waiting_for_capacity":
         require(old["comparison"] is None and old["budget"]["decision"] == "hold")
     else:
@@ -196,9 +212,13 @@ def run(args, *, now):
             _save(fd, name, raw, encoded)
         require(_read(name, parent=fd) == encoded)
         comparison = result["comparison"]
-        order = [] if comparison is None else (
-            comparison["lesson"]["order"] if result["phase"] == "prioritized"
-            else comparison["baseline_order"])
+        if result["phase"] == "waiting_for_capacity":
+            order = []
+        elif comparison is None:
+            order = outcome["selected_tests"]
+        else:
+            order = (comparison["lesson"]["order"] if result["phase"] == "prioritized"
+                     else comparison["baseline_order"])
         return dict(result, receipt_sha256=digest(encoded), order=order,
                     quota_scope="historical observation only" if result["budget"] else "offline only")
 
