@@ -581,6 +581,13 @@ def run(args, *, now, expected_generation=None, admission=None):
     if claim is not None:
         worker_plan, claim_path, baseline.build_claim_sha256 = claim
         baseline.worker_plan, baseline.build_claim = Path(worker_plan), Path(claim_path)
+    if args.action != "status":
+        # The two run trees are evidence. Even an otherwise valid guided
+        # receipt inside either tree must never be a write target.
+        target = args.state_dir.resolve(strict=True)
+        for directory in (args.run, baseline.run):
+            source = directory.resolve(strict=True)
+            require(not target.is_relative_to(source) and not source.is_relative_to(target))
     plain, (original, workers) = _run_one(baseline, now=now, match=True)
     return _run_one(inspection, now=now, paired=(args.action, plain, original, workers))
 
@@ -652,7 +659,8 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
         if admission is not None:
             result = dict(result, **lineage)
         if observe:
-            require(result["phase"] == "review_required" or (paired is not None and result["phase"] in {"prioritized", "rolled_back"}))
+            require(result["phase"] == "review_required"
+                    or (paired is not None and result["phase"] in {"prioritized", "rolled_back"}))
             lineage["observed_test"] = _observed_test(args, outcome, read)
         if worker_files is not None:
             # A budget hold defers comparison. Never save it as a checked pair.
