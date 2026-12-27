@@ -329,8 +329,8 @@ def deliver_planned_build(peer, state, *, brief: bytes, plan: bytes, plan_sha256
                 or not isinstance(budget, dict) or budget.keys() - {"generation", "output_repair"}
                 or type(budget.get("generation")) is not int or budget["generation"] != 2):
             raise ValueError("unexpected brief or generation budget")
-        repair = budget.get("output_repair", 0)
-        if type(repair) is not int or repair not in (0, 1):
+        if "output_repair" in budget and (
+                type(budget["output_repair"]) is not int or budget["output_repair"] != 1):
             raise ValueError("unexpected output repair budget")
 
         pin = plan_sha256.encode("ascii")
@@ -352,9 +352,13 @@ def deliver_planned_build(peer, state, *, brief: bytes, plan: bytes, plan_sha256
         if request != expected:
             raise ValueError("invalid build request")
         accepted = _reserve_planned_build(state, brief_pin)
-        peer.settimeout(5)
-        peer.sendall((b"accepted " if accepted else b"reserved ") + pin + b"\n")
-        peer.shutdown(socket.SHUT_WR)
-    if accepted:
-        build(brief)
+        try:
+            peer.settimeout(5)
+            peer.sendall((b"accepted " if accepted else b"reserved ") + pin + b"\n")
+            peer.shutdown(socket.SHUT_WR)
+        finally:
+            # The durable reservation commits the request. Losing the reply
+            # must neither suppress the callback nor permit another attempt.
+            if accepted:
+                build(brief)
     return accepted

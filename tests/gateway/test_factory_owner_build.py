@@ -165,7 +165,7 @@ def test_owner_build_reserves_before_ack_and_runs_only_once(frozen_build, monkey
     build.assert_called_once_with(brief)
 
 
-@pytest.mark.parametrize("mismatch", ["brief", "plan-pin", "single-arm"])
+@pytest.mark.parametrize("mismatch", ["brief", "plan-pin", "single-arm", "zero-repair"])
 def test_invalid_frozen_inputs_fail_before_reservation(frozen_build, mismatch):
     state, brief, plan, pin = frozen_build
     if mismatch == "brief":
@@ -174,7 +174,10 @@ def test_invalid_frozen_inputs_fail_before_reservation(frozen_build, mismatch):
         plan += b"\n"
     else:
         incomplete = json.loads(plan)
-        incomplete["arms"].pop()
+        if mismatch == "single-arm":
+            incomplete["arms"].pop()
+        else:
+            incomplete["budget"]["output_repair"] = 0
         plan = json.dumps(incomplete).encode()
         pin = sha256(plan).hexdigest()
     build = Mock()
@@ -212,3 +215,16 @@ def test_gateway_never_replies_to_duplicate_or_malformed_ack(ack_status, suffix)
             _run_bot(bot, client, pin)
         operation.result(timeout=5)
     bot.send_message.assert_not_awaited()
+
+
+def test_lost_reply_does_not_strand_or_repeat_a_reserved_build(frozen_build):
+    state, brief, plan, pin = frozen_build
+    client, peer = socket.socketpair()
+    build = Mock()
+    with client:
+        client.sendall(_request(pin))
+        client.shutdown(socket.SHUT_WR)
+    with peer, pytest.raises(OSError):
+        deliver_planned_build(peer, state, brief=brief, plan=plan, plan_sha256=pin, build=build)
+    assert _deliver_request(state, brief, plan, pin, build) == (False, _reply("reserved", pin))
+    build.assert_called_once_with(brief)
