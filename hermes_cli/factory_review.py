@@ -1,0 +1,209 @@
+"""Local handoff for an independently pinned, corrected Factory run.
+
+No live worker, candidate, shell, or provider is started here. The only writable
+object is the operator's private review file. Its pin protects transitions, not
+the authenticity of the original export, which must come from a trusted source.
+"""
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import stat
+import secrets
+from contextlib import contextmanager
+
+from hermes_cli.factory_budget import assess_budget
+from hermes_cli.factory_comparison import checked_inputs, compare_correction, digest, document, require
+from hermes_cli.factory_outcome import verify_outcome
+
+
+@contextmanager
+def _directory(path, *, parent=None):
+    """Walk each component without following links, including the run root."""
+    if parent is None:
+        path = path.absolute()
+        fd = os.open(path.anchor, os.O_DIRECTORY | os.O_RDONLY)
+        parts = path.parts[1:]
+    else:
+        require(not path.is_absolute())
+        fd = os.dup(parent)
+        parts = path.parts
+    try:
+        for part in parts:
+            require(part != "..")
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _read(path, limit=1 << 20, *, parent=None):
+    with _directory(path.parent, parent=parent) as directory:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_size <= limit)
+        data = source.read(limit + 1)
+        require(len(data) == info.st_size)
+    return data
+
+
+def collect(args, root):
+    data = {}
+
+    def read(name):
+        if name not in data:
+            data[name] = _read(Path(name), parent=root)
+        return data[name]
+
+    checked = checked_inputs(read, args.manifest_sha256)
+    batch = document(checked("joined.json"))["generation_batch_sha256"]
+    outcome = verify_outcome(read, plan_sha256=digest(checked("plan")), batch_sha256=batch)
+    # The operator export pins the IDs and timing, not every inspection field.
+    # Bind snapshot bytes at first observation for subsequent drift detection.
+    observed = document(checked("workers.json"))["jobs"]
+    require(observed.keys() == outcome["workers"].keys())
+    for slot, worker in outcome["workers"].items():
+        inspection, = document(read(f"generation/{slot}/generation.after.json"))
+        job = observed[slot]
+        require(job["container"] == inspection["Id"] and all(
+            job[key] == inspection["State"][key] for key in ("StartedAt", "FinishedAt", "ExitCode")
+        ) and all(job[key] == worker[key] for key in ("image", "output_sha256", "seconds")))
+        worker["observed_inspection_sha256"] = {
+            kind: digest(read(f"generation/{slot}/generation.{kind}.json"))
+            for kind in ("inspect", "after")
+        }
+    return outcome, lambda: compare_correction(read, checked, outcome)
+
+
+def _quota(args, now, previous_pin=None):
+    if args.quota is None and args.quota_sha256 is None and previous_pin is None:
+        return None
+    require(args.quota and args.quota_sha256)
+    result = assess_budget(
+        _read(args.quota, 65536), expected_sha256=args.quota_sha256, now=now,
+        previous=_read(args.previous_quota, 65536) if previous_pin else None,
+        previous_sha256=previous_pin,
+    )
+    if previous_pin is not None:
+        if result["decision"] != "recovered":
+            raise ValueError("fresh paired recovery required")
+    elif result["decision"] == "hold" and result["reason"] not in {
+        "quota_exhausted", "quota_reserve", "explicit_limit"
+    }:
+        raise ValueError("invalid or stale budget input")
+    return dict(result, receipt_sha256=args.quota_sha256)
+
+
+def _encode(obj):
+    return (json.dumps(obj, sort_keys=True, allow_nan=False, separators=(",", ":")) + "\n").encode()
+
+
+def _transition(args, now, outcome, compare, old):
+    action = args.action
+    if action == "review" and old is None:
+        budget = _quota(args, now)
+        held = budget is not None and budget["decision"] == "hold"
+        return dict(manifest_sha256=args.manifest_sha256, outcome=outcome, budget=budget,
+                    phase="waiting_for_capacity" if held else "review_required",
+                    comparison=None if held else compare(), live_dispatch_authorized=False,
+                    state="review_required")
+    require(old is not None and old["manifest_sha256"] == args.manifest_sha256
+            and old["outcome"] == outcome and old["state"] == "review_required"
+            and old["live_dispatch_authorized"] is False)
+    if old["phase"] == "waiting_for_capacity":
+        require(old["comparison"] is None and old["budget"]["decision"] == "hold")
+    else:
+        require(old["phase"] in {"review_required", "prioritized", "rolled_back"}
+                and old["comparison"] == compare())
+    if action == "review":
+        # An unpinned duplicate may only reproduce the exact original snapshot.
+        initial = _transition(args, now, outcome, lambda: old["comparison"], None)
+        require(_encode(initial) == _encode(old))
+        return old
+    if action == "status":
+        return old
+    if action == "resume":
+        require(old["phase"] == "waiting_for_capacity" and args.previous_quota)
+        recovery = _quota(args, now, old["budget"]["receipt_sha256"])
+        return dict(old, phase="review_required", recovery=recovery, comparison=compare(),
+                    resumed_from=args.expect_sha256)
+    # A user can change only their own review order. No executable patch, test
+    # omission, change to a source review, or approval can result.
+    if action == "prioritize":
+        require(old["phase"] == "review_required" and old["comparison"]["lesson"]["eligible"])
+        return dict(old, phase="prioritized", prioritized_from=args.expect_sha256)
+    require(action == "rollback" and old["phase"] == "prioritized")
+    return dict(old, phase="rolled_back", restored_from=args.expect_sha256)
+
+
+def _save(directory, name, prior, encoded):
+    """Only the private review order changes. Preserve the old file until publication."""
+    temporary = ".review-" + secrets.token_hex(16)
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if prior is None:
+            os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        else:
+            require(_read(name, parent=directory) == prior)
+            os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+    os.fsync(directory)
+
+
+def run(args, *, now):
+    """Recheck inputs on every read and serialize same-state operator handoff."""
+    import fcntl
+
+    require((args.quota is None) == (args.quota_sha256 is None))
+    require((args.action == "resume") == (args.previous_quota is not None))
+    require(args.action in ("review", "resume") or args.quota is None)
+    require(args.action == "review" or args.expect_sha256)
+    root = args.state_dir.absolute()
+    source = args.run.absolute()
+    require(not root.is_relative_to(source) and not source.is_relative_to(root))
+    with _directory(root) as fd, _directory(source) as inputs:
+        info = os.fstat(fd)
+        require(info.st_uid == os.geteuid() and not info.st_mode & 0o077)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        outcome, compare = collect(args, inputs)
+        name = Path(outcome["plan_sha256"] + ".json")
+        try:
+            raw = _read(name, parent=fd)
+        except FileNotFoundError:
+            require(args.expect_sha256 is None)
+            raw = old = None
+        else:
+            old = document(raw)
+            require(_encode(old) == raw and (args.expect_sha256 is None or digest(raw) == args.expect_sha256))
+        result = _transition(args, now, outcome, compare, old)
+        encoded = _encode(result)
+        if result is not old:
+            _save(fd, name, raw, encoded)
+        require(_read(name, parent=fd) == encoded)
+        comparison = result["comparison"]
+        order = [] if comparison is None else (
+            comparison["lesson"]["order"] if result["phase"] == "prioritized"
+            else comparison["baseline_order"])
+        return dict(result, receipt_sha256=digest(encoded), order=order,
+                    quota_scope="historical observation only" if result["budget"] else "offline only")
+
+
+def command(args):
+    try:
+        result = run(args, now=datetime.now(timezone.utc))
+    except (ValueError, TypeError, AttributeError, OSError, RuntimeError, ImportError,
+            KeyError, IndexError, OverflowError):
+        raise SystemExit("Factory review refused. Check the run, private directory, pins and phase.") from None
+    print(json.dumps(result, sort_keys=True, allow_nan=False))
