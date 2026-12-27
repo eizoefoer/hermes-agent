@@ -14865,8 +14865,8 @@ Examples:
         "factory", help="Verify a retained two-worker build or correction for private review",
         description="Review a private Factory export offline. No dispatch, code execution or promotion.",
     )
-    factory_parser.add_argument("action", choices=["review", "status", "preview", "resume", "prioritize", "rollback"],
-                                help="Review, inspect, stage a private HTML preview, resume a hold or change review order")
+    factory_parser.add_argument("action", choices=["review", "status", "preview", "follow-up", "resume", "prioritize", "rollback"],
+                                help="Review, inspect, stage a private preview or follow-up brief, resume a hold or change review order")
     factory_parser.add_argument("--run", required=True, type=Path, help="Read-only correction, commit join or generated run directory")
     evidence = factory_parser.add_mutually_exclusive_group(required=True)
     evidence.add_argument("--manifest-sha256", help="Independent pin of a correction's verified-inputs.sha256")
@@ -14889,15 +14889,22 @@ Examples:
     )
     factory_parser.add_argument(
         "--generated-review-sha256",
-        help="Trace a correction to its original generated review in the same private state (status or preview)",
+        help="Trace a correction to its original generated review in the same private state (status, preview or follow-up)",
     )
-    factory_parser.add_argument("--local-image-sha256", help="Match both CPU workers to a verified image digest (status or preview)")
+    factory_parser.add_argument("--local-image-sha256", help="Match both CPU workers to a verified image digest (status, preview or follow-up)")
     factory_parser.add_argument(
         "--page-sha256",
-        help="Preview only. Independently reviewed HTML digest. Requires the correction manifest, current and "
+        help="Preview or follow-up. Independently reviewed HTML digest. Requires the correction manifest, current and "
              "generated review pins and local image digest. Saves <brief digest>.html in the private state directory "
              "without opening it or publishing it.",
     )
+    follow = factory_parser.add_argument_group(
+        "Prepare a private follow-up brief for human review",
+        "Use follow-up with the same pins and staged page as preview. Supply both files with mode 0600 "
+        "in private directories (0700). Only the two original assignments are reused. No worker starts.",
+    )
+    follow.add_argument("--feedback", type=Path, help="Saved Factory feedback named <original brief digest>.json")
+    follow.add_argument("--instructions", type=Path, help="Operator JSON with feedback_sha256 and new left and right instructions")
     observed = factory_parser.add_argument_group(
         "Optional operator observation for status on a generated join with one selected test",
         "Supply all four together. Use independent pins. This reads files as data and cannot attest who ran the test.",

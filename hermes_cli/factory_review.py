@@ -1,7 +1,7 @@
 """Local handoff for an independently pinned Factory correction or first join.
 
 No live worker, candidate, shell, or provider is started here. Writes are
-confined to private reviews and explicitly requested preview copies. Pins
+confined to private reviews and explicitly requested preview copies and follow-up briefs. Pins
 protect transitions. The original export must come from a trusted source.
 """
 
@@ -40,12 +40,17 @@ def _directory(path, *, parent=None):
         os.close(fd)
 
 
-def _read(path, limit=1 << 20, *, parent=None):
+def _read(path, limit=1 << 20, *, parent=None, private=False):
     with _directory(path.parent, parent=parent) as directory:
+        if private:
+            folder = os.fstat(directory)
+            require(folder.st_uid == getattr(os, "geteuid")() and stat.S_IMODE(folder.st_mode) == 0o700)
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd, "rb") as source:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_size <= limit)
+        if private:
+            require(info.st_uid == folder.st_uid and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
         data = source.read(limit + 1)
         require(len(data) == info.st_size)
     return data
@@ -318,7 +323,7 @@ def _transition(args, now, outcome, compare, old):
         initial = _transition(args, now, outcome, lambda: old["comparison"], None)
         require(_encode(initial) == _encode(old))
         return old
-    if action in {"status", "preview"}:
+    if action in {"status", "preview", "follow-up"}:
         return old
     if action == "resume":
         require(old["phase"] == "waiting_for_capacity" and args.previous_quota)
@@ -362,7 +367,19 @@ def _save(directory, name, prior, encoded, *, can_create=None, exact_mode=False)
     return True
 
 
-def _stage_preview(state, checked, comparison, page_pin):
+def _stage_once(state, name, data, *, existing=False):
+    try:
+        info = os.stat(name, dir_fd=state, follow_symlinks=False)
+    except FileNotFoundError:
+        require(not existing)
+        _save(state, name, None, data, exact_mode=True)
+        info = os.stat(name, dir_fd=state, follow_symlinks=False)
+    require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+            and info.st_nlink == 1 and info.st_uid == os.fstat(state).st_uid)
+    require(_read(name, parent=state) == data)
+
+
+def _stage_preview(state, checked, comparison, page_pin, *, existing=False):
     """Stage the operator-pinned render without executing or publishing it."""
     require(comparison["corrected_passed"] is True and comparison["regressions"] == [])
     require(checked("render.exit") == checked("browser.exit") == b"0\n")
@@ -375,15 +392,43 @@ def _stage_preview(state, checked, comparison, page_pin):
     brief = document(checked("joined.json"))["brief_sha256"]
     require(_matches(_SHA256, brief))
     name = Path(brief + ".html")
-    try:
-        info = os.stat(name, dir_fd=state, follow_symlinks=False)
-    except FileNotFoundError:
-        _save(state, name, None, page, exact_mode=True)
-        info = os.stat(name, dir_fd=state, follow_symlinks=False)
-    require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
-            and info.st_nlink == 1 and info.st_uid == os.fstat(state).st_uid)
-    require(_read(name, parent=state) == page)
+    _stage_once(state, name, page, existing=existing)
     return dict(filename=name.name, brief_sha256=brief, sha256=page_pin, published=False)
+
+
+def _follow_up(state, checked, brief, feedback, instructions):
+    """Prepare a private brief for review. No chat content becomes an instruction."""
+    from gateway.factory_pilot import is_preview_feedback
+
+    require(feedback.name == brief + ".json")
+    raw = _read(feedback, 1024, private=True)
+    draft = document(raw)
+    require(isinstance(draft, dict) and draft.keys() == {
+        "brief_sha256", "request", "state", "live_dispatch_authorized",
+    })
+    require(raw == (json.dumps(draft, sort_keys=True) + "\n").encode()
+            and draft["brief_sha256"] == brief and draft["state"] == "review_required"
+            and draft["live_dispatch_authorized"] is False and isinstance(draft["request"], str)
+            and is_preview_feedback("/factory_preview feedback " + draft["request"]))
+
+    # Only the operator supplies the new instructions. No inherited references,
+    # repairs, destinations, execution permissions or candidate approval.
+    spec = document(_read(instructions, 16384, private=True))
+    pin = digest(raw)
+    require(isinstance(spec, dict) and spec.keys() == {"feedback_sha256", "left", "right"}
+            and spec["feedback_sha256"] == pin)
+    source = _arms(document(checked("plan")))
+    arms = []
+    for slot in ("left", "right"):
+        arm, text = source[slot], spec[slot]
+        require(arm["brief_sha256"] == brief and arm.get("output_format") == "function-v1"
+                and isinstance(text, str) and text.strip() and text.isprintable() and len(text.encode()) <= 2048)
+        arms.append(dict(slot=slot, paths=[arm["path"]], instruction=text))
+    data = _encode(dict(task_id="follow-up-" + pin, arms=arms, output_format="function-v1"))
+    name = Path("follow-up-" + brief + ".json")
+    _stage_once(state, name, data)
+    return dict(filename=name.name, sha256=digest(data), feedback_sha256=pin,
+                state="review_required", live_dispatch_authorized=False)
 
 
 def run(args, *, now, expected_generation=None):
@@ -412,15 +457,18 @@ def run(args, *, now, expected_generation=None):
         generated_pin = getattr(args, "generated_review_sha256", None)
         image_pin = getattr(args, "local_image_sha256", None)
         page_pin = getattr(args, "page_sha256", None)
-        if args.action == "preview":
+        follow_up = args.action == "follow-up"
+        for option in ("feedback", "instructions"):
+            require((getattr(args, option, None) is not None) == follow_up)
+        if args.action == "preview" or follow_up:
             require(_matches(_SHA256, page_pin) and generated_pin is not None and image_pin is not None)
         else:
             require(page_pin is None)
         if generated_pin is not None:
-            require(args.action in {"status", "preview"} and args.manifest_sha256 is not None)
+            require(args.action in {"status", "preview", "follow-up"} and args.manifest_sha256 is not None)
         worker_files = {} if generated_pin is not None or getattr(args, "require_worker_files", False) else None
         if worker_files is not None:
-            require(args.action in {"review", "status", "preview"} and args.manifest_sha256 is not None)
+            require(args.action in {"review", "status", "preview", "follow-up"} and args.manifest_sha256 is not None)
         outcome, compare, read = collect(args, inputs, worker_files=worker_files)
         if expected_generation is not None:
             # The foreground operator verified the image and both invocations
@@ -429,7 +477,7 @@ def run(args, *, now, expected_generation=None):
             require(_encode(outcome["generation"]) == _encode(expected_generation))
         lineage = _build_lineage(args, read, outcome)
         if image_pin is not None:
-            require(args.action in {"status", "preview"} and (
+            require(args.action in {"status", "preview", "follow-up"} and (
                 args.manifest_sha256 is not None or outcome.get("kind") == "generated_join"
             ))
         name = Path(outcome["plan_sha256"] + ".json")
@@ -465,8 +513,12 @@ def run(args, *, now, expected_generation=None):
             _save(fd, name, raw, encoded)
         require(_read(name, parent=fd) == encoded)
         comparison = result["comparison"]
-        if args.action == "preview":
-            lineage["preview"] = _stage_preview(fd, checked_inputs(read, args.manifest_sha256), comparison, page_pin)
+        if args.action == "preview" or follow_up:
+            checked = checked_inputs(read, args.manifest_sha256)
+            preview = _stage_preview(fd, checked, comparison, page_pin, existing=follow_up)
+            lineage["preview"] = preview
+            if follow_up:
+                lineage["follow_up"] = _follow_up(fd, checked, preview["brief_sha256"], args.feedback, args.instructions)
         if result["phase"] == "waiting_for_capacity":
             order = []
         elif comparison is None:
