@@ -93,7 +93,7 @@ def command(tmp_path, request):
     files = _fixture()
     scenario = getattr(request, "param", "")
     continuity = scenario.startswith("continuity")
-    generated = _generated_join(request.getfixturevalue("join")) if continuity else None
+    first_join = _generated_join(request.getfixturevalue("join")) if continuity else None
     if scenario:
         _local_inspections(files, scenario)
     unchanged_suite = b"# synthetic frozen suite\n"
@@ -141,8 +141,8 @@ def command(tmp_path, request):
         patch_sha256=_digest(files["join/joined.patch"]), state="review_required",
         live_dispatch_authorized=False, **offline,
     )
-    if generated:
-        files.update({f"join/{path.name}": path.read_bytes() for path in (generated.run / "join").iterdir()})
+    if first_join:
+        files.update({f"join/{path.name}": path.read_bytes() for path in (first_join.run / "join").iterdir()})
         joined = json.loads(files["join/result.json"])
         joined["review_plan"]["tests"]["selected"] = ["test_example.py"]
         files["join/result.json"] = json.dumps(joined, separators=(",", ":")).encode()
@@ -172,8 +172,8 @@ def command(tmp_path, request):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
 
-    state_dir = generated.state_dir if generated else tmp_path / "state"
-    if not generated:
+    state_dir = first_join.state_dir if first_join else tmp_path / "state"
+    if not first_join:
         state_dir.mkdir(mode=0o700)
     return Namespace(
         action="review", run=run, state_dir=state_dir,
