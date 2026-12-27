@@ -87,6 +87,7 @@ async def test_operator_plugin_dispatches_native_owner_commands(monkeypatch, tmp
     command_hook = Mock(return_value=None)
     runner.hooks._handlers["command:factory_preview"] = [command_hook]
     adapter.set_message_handler(runner._handle_message)
+    adapter.set_busy_session_handler(runner._handle_active_session_busy_message)
 
     def update(action, number, *, sender=42, raw_bot=bot):
         message = NS(
