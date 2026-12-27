@@ -1,4 +1,4 @@
-from argparse import Namespace
+from argparse import ArgumentParser, Namespace
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import timedelta, timezone
 import hashlib
@@ -719,6 +719,158 @@ def test_generated_join_requires_explicit_generation_opt_in(join):
     with pytest.raises(ValueError):
         _run(args, run=args.run / "join", generation_plan_sha256=None)
     assert not list(args.state_dir.iterdir())
+
+
+def _lesson_record_digest(record):
+    return _digest(json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
+
+
+def _reviewed_lesson_join(join, *, slot="left", defect=None):
+    files = _generation_files(with_initial=False)
+    plan = json.loads(files["plan"])
+    task = plan["arms"][0]["task_id"]
+    brief_arms = {
+        arm["slot"]: dict(slot=arm["slot"], paths=[arm["path"]], instruction=arm["instruction"])
+        for arm in plan["arms"]
+    }
+    guided = brief_arms[slot]
+    text = "Check the zero case before returning a count."
+    failed, passed = "1" * 64, "2" * 64
+    provenance = dict(
+        base="3" * 40, context_sha256="4" * 64, draft_sha256="5" * 64,
+        previous_units=["6" * 40, "7" * 40], current_units=["6" * 40, "8" * 40],
+        comparison=dict(fixed=["test_count.py"], regressed=[], still_failing=[],
+                        previous_execution_sha256=failed),
+        result_sha256="9" * 64, tree="a" * 40, execution_sha256=passed,
+        tests={"test_count.py": "b" * 64},
+        outcomes_verified_by_ci=False, live_dispatch_authorized=False,
+    )
+    proposal = dict(
+        scope="offline_factory_repair_observation", state="review_required", author="Example Writer",
+        manifest_sha256=_lesson_record_digest(provenance),
+        lesson=dict(task_id="prior-count", lesson_id="check-zero", text=text, tags=["count"],
+                    failed_receipt_sha256=failed, passed_receipt_sha256=passed,
+                    offline_provenance=provenance),
+    )
+    review = dict(
+        reviewer="example writer" if defect == "same-author" else "Example Reviewer",
+        task=task, slot=slot, path=guided["paths"][0],
+        instruction_sha256=_digest(guided["instruction"].encode()),
+        proposal_sha256=_lesson_record_digest(proposal), verdict="approve",
+        state="review_required", live_dispatch_authorized=False,
+    )
+    if defect == "wrong-assignment":
+        review["path"] = "unassigned.py"
+    lesson_pin = _lesson_record_digest(review)
+    reference = dict(reference=text, reference_sha256=_digest(text.encode()))
+    expected = dict(slot=slot, lesson_review_sha256=lesson_pin,
+                    lesson_proposal_sha256=review["proposal_sha256"],
+                    reference_sha256=reference["reference_sha256"])
+    if defect == "unreviewed-reference":
+        guided.update(reference)
+    else:
+        guided.update(lesson_proposal=proposal, lesson_review=review, lesson_review_sha256=lesson_pin)
+    brief = _json(dict(task_id=task, arms=list(brief_arms.values()), output_format="function-v1"))
+    files["generation/brief.json"] = brief
+    for arm in plan["arms"]:
+        arm["brief_sha256"] = _digest(brief)
+        if arm["slot"] == slot:
+            arm.update(reference)
+            if defect != "unreviewed-reference":
+                arm.update(lesson_review_sha256=lesson_pin, lesson_proposal_sha256=review["proposal_sha256"])
+            if defect == "plan-reference":
+                arm["reference"] = "Check the one case before returning a count."
+                arm["reference_sha256"] = _digest(arm["reference"].encode())
+            if defect == "plan-review-pin":
+                arm["lesson_review_sha256"] = "0" * 64
+    files["plan"] = files["generation/plan.json"] = _json(plan)
+    batch = json.loads(files[_BATCH])
+    for arm in plan["arms"]:
+        worker = arm["slot"]
+        result = batch["jobs"][worker]["value"]
+        result["plan_sha256"] = _digest(files["plan"])
+        if worker == slot:
+            prompt = files[f"generation/{worker}/prompt.txt"].replace(
+                arm["instruction"].encode(),
+                f'Reference only. Do not reproduce:\n{arm["reference"]}\nTask:\n{arm["instruction"]}'.encode(),
+            )
+            files[f"generation/{worker}/prompt.txt"] = prompt
+            result["prompt_sha256"] = _digest(prompt)
+        files[f"generation/{worker}/result.json"] = _json(result)
+    files[_BATCH] = _json(batch)
+    args = _generated_join(join, files=files)
+    if defect == "misplaced-brief":
+        (args.run / "generation/brief.json").rename(args.run / "brief.json")
+    elif defect == "brief-digest":
+        (args.run / "generation/brief.json").write_bytes(brief + b"\n")
+    return args, expected
+
+
+@pytest.mark.parametrize("slot", ["left", "right"])
+def test_reviewed_lesson_generated_join_review_and_status(join, slot, capsys):
+    from hermes_cli.main import _add_factory_arguments, cmd_factory
+
+    args, lesson = _reviewed_lesson_join(join, slot=slot)
+    parser = ArgumentParser()
+    _add_factory_arguments(parser)
+    flags = [
+        "--run", str(args.run), "--state-dir", str(args.state_dir),
+        "--join-sha256", args.join_sha256, "--generation-plan-sha256", args.generation_plan_sha256,
+        "--lesson-review-sha256", lesson["lesson_review_sha256"],
+    ]
+    before_inputs = _snapshot(args.run)
+    cmd_factory(parser.parse_args(["review", *flags]))
+    stdout = capsys.readouterr().out
+    reviewed = json.loads(stdout)
+    assert reviewed["phase"] == reviewed["state"] == "review_required"
+    assert reviewed["live_dispatch_authorized"] is False
+    outcome = reviewed["outcome"]
+    assert outcome["kind"] == "generated_join"
+    assert outcome["candidate_executed"] is outcome["tests_executed"] is False
+    assert set(outcome["workers"]) == {"left", "right"}
+    assert outcome["lesson"] == lesson
+    before_state = _snapshot(args.state_dir)
+    (receipt_path,) = args.state_dir.iterdir()
+    assert json.loads(receipt_path.read_bytes())["outcome"]["lesson"] == lesson
+    for private in ("Example Writer", "Example Reviewer", "Check the zero case before returning a count."):
+        assert private not in stdout
+        assert private.encode() not in receipt_path.read_bytes()
+    status_flags = ["status", *flags, "--expect-sha256", reviewed["receipt_sha256"]]
+    cmd_factory(parser.parse_args(status_flags))
+    assert json.loads(capsys.readouterr().out) == reviewed
+    with pytest.raises(ValueError):
+        _run(args, "status", expect_sha256=reviewed["receipt_sha256"])
+    assert _snapshot(args.state_dir) == before_state
+    assert _snapshot(args.run) == before_inputs
+
+
+@pytest.mark.parametrize("defect", [
+    "missing-pin", "wrong-pin", "missing-join-pin", "missing-generation-pin", "same-author",
+    "wrong-assignment", "misplaced-brief", "brief-digest", "plan-reference",
+    "plan-review-pin", "unreviewed-reference",
+])
+def test_reviewed_lesson_generated_join_refuses_invalid_evidence_before_state_write(join, defect):
+    args, lesson = _reviewed_lesson_join(join, defect=defect)
+    overrides = {"lesson_review_sha256": lesson["lesson_review_sha256"]}
+    if defect == "missing-pin":
+        overrides["lesson_review_sha256"] = None
+    elif defect == "wrong-pin":
+        overrides["lesson_review_sha256"] = "0" * 64
+    elif defect == "missing-join-pin":
+        overrides["join_sha256"] = None
+    elif defect == "missing-generation-pin":
+        overrides["generation_plan_sha256"] = None
+    before_inputs = _snapshot(args.run)
+    with pytest.raises((ValueError, OSError)):
+        _run(args, **overrides)
+    assert not list(args.state_dir.iterdir())
+    assert _snapshot(args.run) == before_inputs
+
+
+def test_lesson_review_pin_is_refused_for_a_commit_join(join):
+    with pytest.raises(ValueError):
+        _run(join, lesson_review_sha256="1" * 64)
+    assert not list(join.state_dir.iterdir())
 
 
 def _captured_test(join, *, exit_code=0):
