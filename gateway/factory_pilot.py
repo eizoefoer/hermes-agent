@@ -49,6 +49,18 @@ class PracticeAlreadyReserved(Exception):
     """One-shot runner has already accepted a request, even if it failed."""
 
 
+def matches_private_result(brief_digest: bytes, url: str) -> bool:
+    """Bind a retained destination to its reviewed brief without publishing either."""
+    from hashlib import sha256
+
+    return (
+        type(brief_digest) is bytes and len(brief_digest) == 32
+        and type(url) is str and url.isascii()
+        and sha256(brief_digest + url.encode("ascii")).hexdigest()
+        == "3dc7d3f3d011773641e581fa15ff2c0b3a81efa1676449b2260c60133ef75f32"
+    )
+
+
 class ReviewChannel:
     """One request on an operator-supplied private stream; no listener or shell."""
 
@@ -59,13 +71,9 @@ class ReviewChannel:
         if result is not None:
             from hashlib import sha256
 
-            # Commit to one reviewed (brief, destination) without publishing either.
-            # A fixed-width brief digest keeps the two fields unambiguous.
             if (type(result) is not tuple or len(result) != 2
-                    or type(result[0]) is not bytes or type(result[1]) is not str
-                    or not result[1].isascii()
-                    or sha256(sha256(result[0]).digest() + result[1].encode("ascii")).hexdigest()
-                    != "3dc7d3f3d011773641e581fa15ff2c0b3a81efa1676449b2260c60133ef75f32"):
+                    or type(result[0]) is not bytes
+                    or not matches_private_result(sha256(result[0]).digest(), result[1])):
                 raise ValueError("unapproved private result")
         if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_STREAM:
             raise ValueError("expected a connected local stream")

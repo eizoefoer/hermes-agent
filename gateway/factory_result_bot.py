@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
-from gateway.factory_pilot import PracticeAlreadyReserved, ReviewChannel, admits_private_build
+from .factory_pilot import PracticeAlreadyReserved, ReviewChannel, admits_private_build
 
 if TYPE_CHECKING:
     from telegram import Bot
