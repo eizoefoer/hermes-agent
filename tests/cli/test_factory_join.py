@@ -1000,7 +1000,7 @@ def _captured_archive_pin(join, tests):
 
 
 @pytest.fixture
-def staged_test_inputs(join, tmp_path):
+def staged_test_inputs(join, tmp_path, request):
     from tests.cli.test_factory_review import _local_inspections
 
     files = _generation_files(with_initial=False)
@@ -1022,7 +1022,13 @@ def staged_test_inputs(join, tmp_path):
         arm["preview_sha256"] = _digest(preview_path.read_bytes())
     _bind_generation_plan(files, plan)
     _local_inspections(files, "")
-    assembly["context_files_sha256"] = result["context_files_sha256"] = context_pin
+    context_mode = getattr(request, "param", "current")
+    if context_mode == "legacy":
+        assembly.pop("context_files_sha256")
+        result.pop("context_files_sha256")
+    else:
+        value = "0" * 64 if context_mode == "mismatch" else context_pin
+        assembly["context_files_sha256"] = result["context_files_sha256"] = value
     (join.run / "plan.json").write_bytes(_json(assembly))
     (join.run / "result.json").write_bytes(_json(result))
     join = _generated_join(join, files=files)
@@ -1056,6 +1062,18 @@ def test_stage_tests_builds_deterministic_original_join_bundle(staged_test_input
     assert _run(join, "stage-tests", **options)["test_bundle"] == bundle
     assert result["outcome"]["tests_executed"] is False
     assert result["outcome"]["candidate_executed"] is False
+
+
+@pytest.mark.parametrize("staged_test_inputs", ["legacy", "mismatch"], indirect=True)
+def test_stage_tests_accepts_legacy_map_pin_but_refuses_mismatched_assembly(staged_test_inputs, request):
+    join, options, _ = staged_test_inputs
+    if request.node.callspec.params["staged_test_inputs"] == "legacy":
+        bundle = _run(join, "stage-tests", **options)["test_bundle"]
+        assert _digest((join.state_dir / bundle["filename"]).read_bytes()) == bundle["sha256"]
+    else:
+        with pytest.raises(ValueError):
+            _run(join, "stage-tests", **options)
+        assert not (join.state_dir / (join.join_sha256 + ".tests.tar")).exists()
 
 
 @pytest.mark.parametrize("defect", ["preview", "support", "test", "unsafe", "mode", "execution"])
