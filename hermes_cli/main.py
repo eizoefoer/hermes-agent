@@ -14876,6 +14876,9 @@ Examples:
     factory_parser.add_argument("--quota", type=Path, help="Optional paired Plus receipt for a budget-gated handoff")
     factory_parser.add_argument("--quota-sha256", help="Independent pin of --quota")
     factory_parser.add_argument("--previous-quota", type=Path, help="Original blocking receipt, only for resume")
+    factory_parser.add_argument("--worker-plan", type=Path, help="Original admitted worker plan for join status")
+    factory_parser.add_argument("--build-claim", type=Path, help="Claimed capacity.json or resume.json beside its hold")
+    factory_parser.add_argument("--build-claim-sha256", help="Independent claim pin. Supply all three for read-only lineage")
     factory_parser.set_defaults(func=cmd_factory)
 
     # =========================================================================

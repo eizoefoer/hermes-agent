@@ -15,7 +15,7 @@ from contextlib import contextmanager
 
 from hermes_cli.factory_budget import assess_budget
 from hermes_cli.factory_comparison import checked_inputs, compare_correction, digest, document, require
-from hermes_cli.factory_outcome import verify_join, verify_outcome
+from hermes_cli.factory_outcome import _SHA256, _arms, _matches, verify_join, verify_outcome
 
 
 @contextmanager
@@ -89,6 +89,64 @@ def collect(args, root):
             for kind in ("inspect", "after")
         }
     return outcome, lambda: compare_correction(read, checked, outcome)
+
+
+def _build_lineage(args, inputs):
+    """Match independently pinned historical inputs, without granting authority.
+
+    The join's plan.json describes commit extraction. The claim pins a different
+    plan containing the original worker assignments. Neither proves who executed
+    those assignments or that the recorded quota is available now.
+    """
+    options = ("build_claim", "build_claim_sha256", "worker_plan")
+    supplied = [getattr(args, name, None) is not None for name in options]
+    if not any(supplied):
+        return {}
+    require(all(supplied) and args.action == "status" and getattr(args, "join_sha256", None))
+    # Recheck the pin on the bytes used here, even though verify_join already
+    # verified the full checkpoint, ordered patches and review selection.
+    result = _read(Path("result.json"), parent=inputs)
+    require(digest(result) == args.join_sha256)
+    joined = document(result)
+    raw = _read(args.worker_plan, 512 * 1024)
+    worker_pin = digest(raw)
+    plan = document(raw)
+    arms = _arms(plan)
+    # Use the producer's two fixed budgets with strict JSON number types.
+    require(_encode(plan["budget"]) in (b'{"generation":2}\n', b'{"generation":2,"output_repair":1}\n'))
+    for slot, arm in arms.items():
+        require(all(arm[key] == joined[key] for key in ("brief_sha256", "preview_sha256", "task_id", "base")))
+        require([arm["path"]] == joined["assignments"][slot])
+
+    def read_claim(directory, name, pin, phase, decision):
+        data = _read(Path(name), 65536, parent=directory)
+        require(digest(data) == pin)
+        row = document(data)
+        require(data == _encode(row) and row["state"] == "review_required"
+                and row["live_dispatch_authorized"] is False and row["phase"] == phase)
+        require(row["brief_sha256"] == joined["brief_sha256"] and row["plan_sha256"] == worker_pin)
+        require(isinstance(row["reservation"], list))
+        device, inode = row["reservation"]
+        require(type(device) is int and device >= 0 and type(inode) is int and inode > 0)
+        budget = row["budget"]
+        require(budget["live_dispatch_authorized"] is False and budget["decision"] == decision)
+        require(_matches(_SHA256, budget["receipt_sha256"]))
+        require(datetime.fromisoformat(row["assessed_at"]).tzinfo is not None)
+        return row
+
+    name = args.build_claim.name
+    require(name in ("capacity.json", "resume.json"))
+    resumed = name == "resume.json"
+    with _directory(args.build_claim.parent) as fd:
+        claim = read_claim(fd, name, args.build_claim_sha256, "claimed", "recovered" if resumed else "ready")
+        require(("resumed_from" in claim) == resumed)
+        if resumed:
+            held = read_claim(fd, "capacity.json", claim["resumed_from"], "waiting_for_capacity", "hold")
+            require("resumed_from" not in held and held["reservation"] == claim["reservation"])
+            require(held["budget"]["receipt_sha256"] != claim["budget"]["receipt_sha256"])
+            require(datetime.fromisoformat(held["assessed_at"]) < datetime.fromisoformat(claim["assessed_at"]))
+    return {"build_lineage": dict(claim_sha256=args.build_claim_sha256, worker_plan_sha256=worker_pin,
+                                  brief_sha256=joined["brief_sha256"], resumed_from=claim.get("resumed_from"))}
 
 
 def _quota(args, now, previous_pin=None):
@@ -197,6 +255,7 @@ def run(args, *, now):
         require(info.st_uid == get_effective_uid() and not info.st_mode & 0o077)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         outcome, compare = collect(args, inputs)
+        lineage = _build_lineage(args, inputs)
         name = Path(outcome["plan_sha256"] + ".json")
         try:
             raw = _read(name, parent=fd)
@@ -219,7 +278,7 @@ def run(args, *, now):
         else:
             order = (comparison["lesson"]["order"] if result["phase"] == "prioritized"
                      else comparison["baseline_order"])
-        return dict(result, receipt_sha256=digest(encoded), order=order,
+        return dict(result, receipt_sha256=digest(encoded), order=order, **lineage,
                     quota_scope="historical observation only" if result["budget"] else "offline only")
 
 
