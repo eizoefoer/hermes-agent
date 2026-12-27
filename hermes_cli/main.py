@@ -14879,6 +14879,10 @@ Examples:
     factory_parser.add_argument("--worker-plan", type=Path, help="Original admitted worker plan for join status")
     factory_parser.add_argument("--build-claim", type=Path, help="Claimed capacity.json or resume.json beside its hold")
     factory_parser.add_argument("--build-claim-sha256", help="Independent claim pin. Supply all three for read-only lineage")
+    factory_parser.add_argument(
+        "--require-worker-files", action="store_true",
+        help="Require both original files to match their worker outputs (function-v1 correction review/status)",
+    )
     factory_parser.add_argument("--local-image-sha256", help="Match both original CPU workers to an independently verified image digest (hex, corrected-run status only)")
     factory_parser.set_defaults(func=cmd_factory)
 
