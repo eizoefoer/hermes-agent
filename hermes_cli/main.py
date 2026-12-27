@@ -11470,13 +11470,17 @@ def _add_factory_arguments(factory_parser):
     follow.add_argument("--feedback", type=Path, help="Saved Factory feedback named <original brief digest>.json")
     follow.add_argument("--instructions", type=Path, help="Operator JSON with feedback_sha256 and new left and right instructions")
     observed = factory_parser.add_argument_group(
-        "Optional operator observation for status on a generated join with one selected test",
-        "Supply all four together. Use independent pins. This reads files as data and cannot attest who ran the test.",
+        "Optional operator observation for status on a generated join",
+        "Pin the execution and every selected test in plan order. This reads files as data and cannot attest who ran them.",
     )
     observed.add_argument("--execution", type=Path, help="Original read-join --capture-test JSON")
     observed.add_argument("--execution-sha256", help="Pin of the original execution receipt")
     observed.add_argument("--selected-test-file", type=Path, help="Exact selected test from the trusted base")
     observed.add_argument("--selected-test-sha256", help="Independent digest of that test")
+    observed.add_argument(
+        "--additional-selected-test", action="append", nargs=2, metavar=("FILE", "SHA256"),
+        help="After the first selected test, repeat for each remaining file and its independent pin in plan order",
+    )
 
 
 def cmd_factory(args):

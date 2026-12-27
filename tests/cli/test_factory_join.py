@@ -873,12 +873,9 @@ def test_lesson_review_pin_is_refused_for_a_commit_join(join):
     assert not list(join.state_dir.iterdir())
 
 
-def _captured_test(join, *, exit_code=0):
-    selected_test = join.run.parent / "test_left.py"
-    test_bytes = b"assert True\n"
-    selected_test.write_bytes(test_bytes)
+def _captured_archive_pin(join, tests):
     plan = json.loads((join.run / "plan").read_bytes())
-    entries = {selected_test.name: test_bytes}
+    entries = dict(tests)
     for arm in plan["arms"]:
         output = join.run / "generation" / arm["slot"] / "generation.stdout"
         entries[arm["path"]] = arm["source"].encode() + b"\n\n" + output.read_bytes()
@@ -889,10 +886,17 @@ def _captured_test(join, *, exit_code=0):
             member.size = len(content)
             member.mode = 0o644
             archive.addfile(member, io.BytesIO(content))
+    return _digest(bundle.getvalue())
 
+
+def _captured_test(join, *, exit_code=0):
+    selected_test = join.run.parent / "test_left.py"
+    test_bytes = b"assert True\n"
+    selected_test.write_bytes(test_bytes)
     result = json.loads((join.run / "join/result.json").read_bytes())
     captured = dict(tree=result["tree"], result=join.join_sha256,
-                    archive=_digest(bundle.getvalue()), test=_digest(test_bytes), exit=exit_code,
+                    archive=_captured_archive_pin(join, {selected_test.name: test_bytes}),
+                    test=_digest(test_bytes), exit=exit_code,
                     observed="captured stdout", stderr="captured stderr", state="review_required")
     execution = join.run.parent / "execution.json"
     execution.write_bytes(_capture_json(captured))
@@ -1007,6 +1011,103 @@ def test_generated_join_status_rejects_one_capture_for_multiple_selected_tests(j
     before = _snapshot(join.run.parent)
     with pytest.raises(ValueError):
         _run(join, "status", expect_sha256=reviewed["receipt_sha256"], **args)
+    assert _snapshot(join.run.parent) == before
+
+
+@pytest.fixture
+def captured_suite(join):
+    selected = ["test_left.py", "test_right.py", "tests/test_extra.py"]
+    join = _generated_join(join, selected_tests=selected)
+    reviewed = _run(join)
+    tests = {path: f"# Synthetic fixture for {path}\n".encode() for path in selected}
+    archive_pin = _captured_archive_pin(join, tests)
+    files, captures = [], []
+    for path, content in tests.items():
+        test_file = join.run.parent / path
+        test_file.parent.mkdir(exist_ok=True)
+        test_file.write_bytes(content)
+        pin = _digest(content)
+        files.append((test_file, pin))
+        captures.append(dict(path=path, tree=reviewed["outcome"]["tree"], result=join.join_sha256,
+                             archive=archive_pin, test=pin, exit=0, state="review_required",
+                             observed="suite stdout", stderr="suite stderr"))
+    (first_file, first_pin), *additional = files
+    args = dict(execution=join.run.parent / "execution.json",
+                selected_test_file=first_file, selected_test_sha256=first_pin,
+                additional_selected_test=additional)
+    return join, reviewed, args, captures
+
+
+@pytest.mark.parametrize("last_exit", [0, 3], ids=["pass", "fail"])
+def test_generated_join_status_projects_observed_suite_in_selected_order(captured_suite, capsys, last_exit):
+    from hermes_cli.main import _add_factory_arguments, cmd_factory
+
+    join, reviewed, args, captures = captured_suite
+    captures[-1]["exit"] = last_exit
+    raw = _capture_json(captures)
+    args["execution"].write_bytes(raw)
+    execution_pin = _digest(raw)
+    before = _snapshot(join.run.parent)
+    parser = ArgumentParser()
+    _add_factory_arguments(parser)
+    flags = [
+        "status", "--run", str(join.run), "--state-dir", str(join.state_dir),
+        "--join-sha256", join.join_sha256, "--generation-plan-sha256", join.generation_plan_sha256,
+        "--expect-sha256", reviewed["receipt_sha256"],
+        "--execution", str(args["execution"]), "--execution-sha256", execution_pin,
+        "--selected-test-file", str(args["selected_test_file"]),
+        "--selected-test-sha256", args["selected_test_sha256"],
+    ]
+    for path, pin in args["additional_selected_test"]:
+        flags.extend(["--additional-selected-test", str(path), pin])
+    cmd_factory(parser.parse_args(flags))
+    output = capsys.readouterr()
+    verdict = "fail" if last_exit else "pass"
+    assert json.loads(output.out) == dict(reviewed, observed_test={
+        "execution_sha256": execution_pin,
+        "archive_sha256": captures[0]["archive"],
+        "origin": "operator_supplied",
+        "ci_verified": False,
+        "verdict": verdict,
+        "tests": [
+            dict(path=path, test_sha256=row["test"], exit=exit_code, verdict=test_verdict)
+            for path, row, exit_code, test_verdict in zip(
+                reviewed["order"], captures, (0, 0, last_exit), ("pass", "pass", verdict), strict=True,
+            )
+        ],
+    })
+    assert all(stream not in output.out + output.err for stream in ("suite stdout", "suite stderr"))
+    assert _run(join, "status", expect_sha256=reviewed["receipt_sha256"]) == reviewed
+    assert _snapshot(join.run.parent) == before
+
+
+@pytest.mark.parametrize("defect", [
+    "missing-row", "wrong-order", "wrong-path", "wrong-pin", "invalid-exit", "incomplete-archive", "review",
+])
+def test_generated_join_rejects_invalid_suite_without_state_changes(captured_suite, defect):
+    join, reviewed, args, captures = captured_suite
+    if defect == "missing-row":
+        captures.pop()
+    elif defect == "wrong-order":
+        captures.reverse()
+    elif defect == "wrong-path":
+        captures[-1]["path"] = "test_extra.py"
+    elif defect == "wrong-pin":
+        path, _ = args["additional_selected_test"][-1]
+        args["additional_selected_test"][-1] = (path, "0" * 64)
+    elif defect == "invalid-exit":
+        captures[-1]["exit"] = False
+    elif defect == "incomplete-archive":
+        paths = [args["selected_test_file"], args["additional_selected_test"][0][0]]
+        partial_pin = _captured_archive_pin(join, {path.name: path.read_bytes() for path in paths})
+        for row in captures:
+            row["archive"] = partial_pin
+    raw = _capture_json(captures)
+    args["execution"].write_bytes(raw)
+    before = _snapshot(join.run.parent)
+    with pytest.raises(ValueError):
+        _run(join, "review" if defect == "review" else "status",
+             expect_sha256=reviewed["receipt_sha256"], execution_sha256=_digest(raw), **args)
     assert _snapshot(join.run.parent) == before
 
 
