@@ -14865,8 +14865,8 @@ Examples:
         "factory", help="Verify a retained two-worker build or correction for private review",
         description="Review a private Factory export offline. No dispatch, code execution or promotion.",
     )
-    factory_parser.add_argument("action", choices=["review", "status", "resume", "prioritize", "rollback"],
-                                help="Review once, inspect, resume a budget hold, or change/restore review order")
+    factory_parser.add_argument("action", choices=["review", "status", "preview", "resume", "prioritize", "rollback"],
+                                help="Review, inspect, stage a private HTML preview, resume a hold or change review order")
     factory_parser.add_argument("--run", required=True, type=Path, help="Read-only correction, commit join or generated run directory")
     evidence = factory_parser.add_mutually_exclusive_group(required=True)
     evidence.add_argument("--manifest-sha256", help="Independent pin of a correction's verified-inputs.sha256")
@@ -14889,9 +14889,15 @@ Examples:
     )
     factory_parser.add_argument(
         "--generated-review-sha256",
-        help="Trace a correction to its original generated review in the same private state (status only)",
+        help="Trace a correction to its original generated review in the same private state (status or preview)",
     )
-    factory_parser.add_argument("--local-image-sha256", help="Match both original CPU workers to an independently verified image digest (hex, correction or generated run status)")
+    factory_parser.add_argument("--local-image-sha256", help="Match both CPU workers to a verified image digest (status or preview)")
+    factory_parser.add_argument(
+        "--page-sha256",
+        help="Preview only. Independently reviewed HTML digest. Requires the correction manifest, current and "
+             "generated review pins and local image digest. Saves <brief digest>.html in the private state directory "
+             "without opening it or publishing it.",
+    )
     observed = factory_parser.add_argument_group(
         "Optional operator observation for status on a generated join with one selected test",
         "Supply all four together. Use independent pins. This reads files as data and cannot attest who ran the test.",
