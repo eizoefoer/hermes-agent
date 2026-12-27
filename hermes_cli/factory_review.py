@@ -185,7 +185,14 @@ def _generated_review(read, state, pin, result, worker_files):
                 changed_slot=changed, retained_slot=retained)
 
 
-def _build_lineage(args, inputs):
+def _join_inputs_sha256(units, expected_tree, context_sha256, local_image_sha256):
+    return digest(_encode(dict(
+        units=units, expected_tree=expected_tree, context_sha256=context_sha256,
+        local_image_sha256=local_image_sha256,
+    )))
+
+
+def _build_lineage(args, read, outcome):
     """Match independently pinned historical inputs, without granting authority.
 
     The join's plan.json describes patch assembly. The claim pins a different
@@ -197,13 +204,11 @@ def _build_lineage(args, inputs):
     if not any(supplied):
         return {}
     require(all(supplied) and args.action == "status" and getattr(args, "join_sha256", None))
-    # Recheck the pin on the bytes used here, even though verify_join already
-    # verified the full checkpoint, ordered patches and review selection.
+    # Use the same cached bytes that passed verify_join, including the
+    # assembly plan bound to the result through its checkpoint.
     generation_pin = getattr(args, "generation_plan_sha256", None)
-    name = "join/result.json" if generation_pin is not None else "result.json"
-    result = _read(Path(name), parent=inputs)
-    require(digest(result) == args.join_sha256)
-    joined = document(result)
+    prefix = "join/" if generation_pin is not None else ""
+    joined = document(read(prefix + "result.json"))
     raw = _read(args.worker_plan, 512 * 1024)
     worker_pin = digest(raw)
     require(generation_pin is None or worker_pin == generation_pin)
@@ -234,6 +239,7 @@ def _build_lineage(args, inputs):
     name = args.build_claim.name
     require(name in ("capacity.json", "resume.json"))
     resumed = name == "resume.json"
+    held = None
     with _directory(args.build_claim.parent) as fd:
         claim = read_claim(fd, name, args.build_claim_sha256, "claimed", "recovered" if resumed else "ready")
         require(("resumed_from" in claim) == resumed)
@@ -242,8 +248,25 @@ def _build_lineage(args, inputs):
             require("resumed_from" not in held and held["reservation"] == claim["reservation"])
             require(held["budget"]["receipt_sha256"] != claim["budget"]["receipt_sha256"])
             require(datetime.fromisoformat(held["assessed_at"]) < datetime.fromisoformat(claim["assessed_at"]))
-    return {"build_lineage": dict(claim_sha256=args.build_claim_sha256, worker_plan_sha256=worker_pin,
-                                  brief_sha256=joined["brief_sha256"], resumed_from=claim.get("resumed_from"))}
+    lineage = dict(claim_sha256=args.build_claim_sha256, worker_plan_sha256=worker_pin,
+                   brief_sha256=joined["brief_sha256"], resumed_from=claim.get("resumed_from"))
+    # Earlier claims bind only the worker plan. A transferred join must
+    # match both halves of its stronger binding or fail without a verdict.
+    key = "join_inputs_sha256"
+    if key in claim["budget"] or (held is not None and key in held["budget"]):
+        if held is None:
+            raise ValueError("expected an original join hold")
+        assembly = document(read(prefix + "plan.json"))
+        image = None
+        if generation_pin is not None:
+            workers = outcome["generation"]["workers"]
+            require(workers["left"]["image"] == workers["right"]["image"])
+            image = workers["left"]["image"].removeprefix("sha256:")
+        expected = _join_inputs_sha256(assembly["units"], assembly["expected_tree"],
+                                       assembly["context_sha256"], image)
+        require(held["budget"].get(key) == claim["budget"].get(key) == expected)
+        lineage[key] = expected
+    return {"build_lineage": lineage}
 
 
 def _quota(args, now, previous_pin=None):
@@ -404,7 +427,7 @@ def run(args, *, now, expected_generation=None):
             # before assembly. Bind this write to that exact evidence snapshot.
             require(args.action == "review" and outcome["kind"] == "generated_join")
             require(_encode(outcome["generation"]) == _encode(expected_generation))
-        lineage = _build_lineage(args, inputs)
+        lineage = _build_lineage(args, read, outcome)
         if image_pin is not None:
             require(args.action in {"status", "preview"} and (
                 args.manifest_sha256 is not None or outcome.get("kind") == "generated_join"

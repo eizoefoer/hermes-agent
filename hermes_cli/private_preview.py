@@ -919,10 +919,7 @@ def _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context
     # The capacity record already binds the brief and the complete plan.
     # Bind the remaining execution inputs so recovery cannot switch modes,
     # substitute another unit or redirect the build to a different tree.
-    binding = digest(factory_review._encode(dict(
-        units=units, expected_tree=expected_tree, context_sha256=context_sha256,
-        local_image_sha256=local_image_sha256,
-    )))
+    binding = factory_review._join_inputs_sha256(units, expected_tree, context_sha256, local_image_sha256)
     accepted = admit(join, binding)
     if accepted:
         require(verdict is not None)
