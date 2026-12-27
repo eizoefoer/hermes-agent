@@ -214,8 +214,8 @@ def _transition(args, now, outcome, compare, old):
     return dict(old, phase="rolled_back", restored_from=args.expect_sha256)
 
 
-def _save(directory, name, prior, encoded):
-    """Only the private review order changes. Preserve the old file until publication."""
+def _save(directory, name, prior, encoded, *, can_create=None):
+    """Publish a private receipt. A lapsed creation window leaves no claim."""
     temporary = ".review-" + secrets.token_hex(16)
     fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
     try:
@@ -224,6 +224,8 @@ def _save(directory, name, prior, encoded):
             stream.flush()
             os.fsync(stream.fileno())
         if prior is None:
+            if can_create is not None and not can_create():
+                return False
             os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
         else:
             require(_read(name, parent=directory) == prior)
@@ -234,6 +236,7 @@ def _save(directory, name, prior, encoded):
         except FileNotFoundError:
             pass
     os.fsync(directory)
+    return True
 
 
 def run(args, *, now):

@@ -452,7 +452,7 @@ def _commit_planned_build(peer, state, brief, brief_pin, pin, build, quota, quot
 
 def resume_planned_build(
     state, *, brief: bytes, plan: bytes, plan_sha256: str, build, expect_sha256: str,
-    previous_quota: bytes, quota: bytes, quota_sha256: str,
+    previous_quota: bytes, quota: bytes, quota_sha256: str, _claim_open=None,
 ):
     """Continue a held offline reservation once. No new Telegram request.
 
@@ -495,7 +495,10 @@ def resume_planned_build(
         require(decision["decision"] == "recovered" and then < now)
         resumed = _capacity_record(slot, brief_pin, plan_sha256, dict(decision, receipt_sha256=quota_sha256), now)
         resumed["resumed_from"] = expect_sha256
-        _save(slot, Path("resume.json"), None, _encode(resumed))
+        # Recheck after flushing, immediately before publishing the claim.
+        # Once published, expiry must not suppress the callback.
+        if not _save(slot, Path("resume.json"), None, _encode(resumed), can_create=_claim_open):
+            return None
     build(brief)
     return True
 
@@ -623,8 +626,11 @@ def serve_planned_build(
         expires = created + timeout
         deadline = time.monotonic() + (expires - now)
 
+        def time_left():
+            return min(deadline - time.monotonic(), expires - time.time())
+
         def admission_left():
-            remaining = min(deadline - time.monotonic(), expires - time.time())
+            remaining = time_left()
             if remaining <= 0:
                 raise TimeoutError("build admission expired")
             return remaining
@@ -675,4 +681,5 @@ def serve_planned_build(
     return resume_planned_build(
         state, brief=brief, plan=plan, plan_sha256=plan_sha256, build=build,
         expect_sha256=hold_pin, previous_quota=quota, quota=fresh, quota_sha256=fresh_pin,
+        _claim_open=lambda: time_left() > 0,
     )
