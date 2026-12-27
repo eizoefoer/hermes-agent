@@ -73,13 +73,14 @@ def _feedback_draft(binding, request):
         raise ValueError("Preview changed.")
     home = Path(__file__).parent.resolve(strict=True).parents[1]
     directory = home / "factory-feedback"
+    uid = getattr(os, "geteuid")()
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as stack:
         def private_dir(path, *, parent_fd=None):
             fd = os.open(path, flags, dir_fd=parent_fd)
             stack.callback(os.close, fd)
             info = os.fstat(fd)
-            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
                 raise ValueError("Expected a private directory.")
             return fd
 
@@ -105,7 +106,7 @@ def _feedback_draft(binding, request):
             except FileExistsError:
                 # Never follow a link or replace an existing request.
                 prior = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if (not stat.S_ISREG(prior.st_mode) or prior.st_nlink != 1 or prior.st_uid != os.geteuid()
+                if (not stat.S_ISREG(prior.st_mode) or prior.st_nlink != 1 or prior.st_uid != uid
                         or stat.S_IMODE(prior.st_mode) != 0o600):
                     raise ValueError("Unsafe feedback destination.")
                 return False
