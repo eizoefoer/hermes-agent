@@ -285,8 +285,10 @@ def collect(args, root, *, worker_files=None):
     return outcome, compare, read
 
 
-def _generated_review(read, state, pin, result, worker_files):
+def _generated_review(args, read, state, pin, result, worker_files):
     """Connect a correction to an existing first review using one input snapshot."""
+    from argparse import Namespace
+
     outcome = result["outcome"]
     raw = _read(Path(digest(read("join/plan.json")) + ".json"), parent=state)
     require(digest(raw) == pin)
@@ -308,9 +310,16 @@ def _generated_review(read, state, pin, result, worker_files):
         files = worker_files[slot]
         require(worker["content_sha256"] == files["initial_sha256"]
                 and files["retained"] is (slot != changed))
+    # Check the original reservation in the same snapshot as its join. The
+    # correction does not inherit the workers' claim or acquire a new one.
+    original = Namespace(**dict(vars(args), action="status", join_sha256=first["join_sha256"],
+                                generation_plan_sha256=outcome["plan_sha256"]))
+    provenance = _build_lineage(original, read, joined, admission=None)
+    recorded = {"build_lineage": first["build_lineage"]} if "build_lineage" in first else {}
+    require(_encode(provenance) == _encode(recorded))
     retained, = worker_files.keys() - {changed}
     return dict(receipt_sha256=pin, join_sha256=first["join_sha256"],
-                changed_slot=changed, retained_slot=retained)
+                changed_slot=changed, retained_slot=retained, **provenance)
 
 
 def _join_inputs_sha256(units, expected_tree, context_sha256, local_image_sha256):
@@ -799,7 +808,11 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             # before assembly. Bind this write to that exact evidence snapshot.
             require(args.action == "review" and outcome["kind"] == "generated_join")
             require(_encode(outcome["generation"]) == _encode(expected_generation))
-        lineage = _build_lineage(args, read, outcome, admission)
+        if generated_pin is not None:
+            require(admission is None)
+            lineage = {}  # Claim inputs belong to the original review below.
+        else:
+            lineage = _build_lineage(args, read, outcome, admission)
         if image_pin is not None:
             require(args.action in {"status", "preview", "follow-up"} and (
                 args.manifest_sha256 is not None or outcome.get("kind") == "generated_join"
@@ -829,7 +842,7 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             require(result["comparison"] is not None and worker_files.keys() == {"left", "right"})
             lineage["worker_files"] = worker_files
         if generated_pin is not None:
-            lineage["generated_review"] = _generated_review(read, fd, generated_pin, result, worker_files)
+            lineage["generated_review"] = _generated_review(args, read, fd, generated_pin, result, worker_files)
         if image_pin is not None:
             # Use the inspection hashes pinned by the verified review. Keep
             # these derived observations out of the immutable review bytes.
