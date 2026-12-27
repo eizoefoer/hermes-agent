@@ -1,8 +1,8 @@
 """Local handoff for an independently pinned Factory correction or first join.
 
-No live worker, candidate, shell, or provider is started here. The only writable
-object is the operator's private review file. Its pin protects transitions, not
-the authenticity of the original export, which must come from a trusted source.
+No live worker, candidate, shell, or provider is started here. Writes are
+confined to private reviews and explicitly requested preview copies. Pins
+protect transitions. The original export must come from a trusted source.
 """
 
 from datetime import datetime, timezone
@@ -295,7 +295,7 @@ def _transition(args, now, outcome, compare, old):
         initial = _transition(args, now, outcome, lambda: old["comparison"], None)
         require(_encode(initial) == _encode(old))
         return old
-    if action == "status":
+    if action in {"status", "preview"}:
         return old
     if action == "resume":
         require(old["phase"] == "waiting_for_capacity" and args.previous_quota)
@@ -311,12 +311,15 @@ def _transition(args, now, outcome, compare, old):
     return dict(old, phase="rolled_back", restored_from=args.expect_sha256)
 
 
-def _save(directory, name, prior, encoded, *, can_create=None):
-    """Publish a private receipt. A lapsed creation window leaves no claim."""
+def _save(directory, name, prior, encoded, *, can_create=None, exact_mode=False):
+    """Publish a private file. A lapsed creation window leaves no claim."""
     temporary = ".review-" + secrets.token_hex(16)
     fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
     try:
         with os.fdopen(fd, "wb") as stream:
+            if exact_mode:
+                # A restrictive umask must not strand a non-replayable file.
+                os.fchmod(stream.fileno(), 0o600)
             stream.write(encoded)
             stream.flush()
             os.fsync(stream.fileno())
@@ -334,6 +337,30 @@ def _save(directory, name, prior, encoded, *, can_create=None):
             pass
     os.fsync(directory)
     return True
+
+
+def _stage_preview(state, checked, comparison, page_pin):
+    """Stage the operator-pinned render without executing or publishing it."""
+    require(comparison["corrected_passed"] is True and comparison["regressions"] == [])
+    require(checked("render.exit") == checked("browser.exit") == b"0\n")
+    page = checked("index.html")
+    require(page.strip() and digest(page) == page_pin)
+    # The approved browser export records the response body digest. A join's
+    # preview_sha256 describes a source preview, not the rendered page.
+    captures = [line for line in checked("browser.log").splitlines() if b"Exact response SHA-256" in line]
+    require(captures == [b"Synthetic owner received 200. Exact response SHA-256 " + page_pin.encode("ascii")])
+    brief = document(checked("joined.json"))["brief_sha256"]
+    require(_matches(_SHA256, brief))
+    name = Path(brief + ".html")
+    try:
+        info = os.stat(name, dir_fd=state, follow_symlinks=False)
+    except FileNotFoundError:
+        _save(state, name, None, page, exact_mode=True)
+        info = os.stat(name, dir_fd=state, follow_symlinks=False)
+    require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+            and info.st_nlink == 1 and info.st_uid == os.fstat(state).st_uid)
+    require(_read(name, parent=state) == page)
+    return dict(filename=name.name, brief_sha256=brief, sha256=page_pin, published=False)
 
 
 def run(args, *, now, expected_generation=None):
@@ -360,11 +387,17 @@ def run(args, *, now, expected_generation=None):
         if observe:
             require(args.action == "status" and all(v is not None for v in observation))
         generated_pin = getattr(args, "generated_review_sha256", None)
+        image_pin = getattr(args, "local_image_sha256", None)
+        page_pin = getattr(args, "page_sha256", None)
+        if args.action == "preview":
+            require(_matches(_SHA256, page_pin) and generated_pin is not None and image_pin is not None)
+        else:
+            require(page_pin is None)
         if generated_pin is not None:
-            require(args.action == "status" and args.manifest_sha256 is not None)
+            require(args.action in {"status", "preview"} and args.manifest_sha256 is not None)
         worker_files = {} if generated_pin is not None or getattr(args, "require_worker_files", False) else None
         if worker_files is not None:
-            require(args.action in {"review", "status"} and args.manifest_sha256 is not None)
+            require(args.action in {"review", "status", "preview"} and args.manifest_sha256 is not None)
         outcome, compare, read = collect(args, inputs, worker_files=worker_files)
         if expected_generation is not None:
             # The foreground operator verified the image and both invocations
@@ -372,9 +405,8 @@ def run(args, *, now, expected_generation=None):
             require(args.action == "review" and outcome["kind"] == "generated_join")
             require(_encode(outcome["generation"]) == _encode(expected_generation))
         lineage = _build_lineage(args, inputs)
-        image_pin = getattr(args, "local_image_sha256", None)
         if image_pin is not None:
-            require(args.action == "status" and (
+            require(args.action in {"status", "preview"} and (
                 args.manifest_sha256 is not None or outcome.get("kind") == "generated_join"
             ))
         name = Path(outcome["plan_sha256"] + ".json")
@@ -410,6 +442,8 @@ def run(args, *, now, expected_generation=None):
             _save(fd, name, raw, encoded)
         require(_read(name, parent=fd) == encoded)
         comparison = result["comparison"]
+        if args.action == "preview":
+            lineage["preview"] = _stage_preview(fd, checked_inputs(read, args.manifest_sha256), comparison, page_pin)
         if result["phase"] == "waiting_for_capacity":
             order = []
         elif comparison is None:

@@ -1,6 +1,8 @@
 from argparse import Namespace
 from datetime import timedelta
 import json
+import os
+import stat
 
 import pytest
 
@@ -14,11 +16,15 @@ FIRST = "test_example.ExampleTests.test_first"
 SECOND = "test_example.ExampleTests.test_second"
 
 
-def _transcript(*, failed):
-    result = "FAIL" if failed else "ok"
-    lines = [f"test_first ({FIRST}) ... ok", f"test_second ({SECOND}) ... {result}", ""]
+def _transcript(*, failed, failed_case=SECOND):
+    lines = []
+    for name, case in (("test_first", FIRST), ("test_second", SECOND)):
+        result = "FAIL" if failed and case == failed_case else "ok"
+        lines.append(f"{name} ({case}) ... {result}")
+    lines.append("")
     if failed:
-        lines += ["=" * 70, f"FAIL: test_second ({SECOND})", "-" * 70,
+        name = failed_case.rsplit(".", 1)[1]
+        lines += ["=" * 70, f"FAIL: {name} ({failed_case})", "-" * 70,
                   "AssertionError: synthetic failure", ""]
     lines += ["-" * 70, "Ran 2 tests in 0.001s", "",
               "FAILED (failures=1)" if failed else "OK", ""]
@@ -469,6 +475,133 @@ def test_generated_review_pin_rejects_different_original_join_without_writing(co
     with pytest.raises(ValueError):
         _run(command, "status", expect_sha256=pin, generated_review_sha256=generated["receipt_sha256"])
     assert _snapshot(command.state_dir) == before
+
+
+_PREVIEW_PAGE = b"<!doctype html>\n<title>Synthetic owner preview</title>\n"
+_PREVIEW_SHA256 = _digest(_PREVIEW_PAGE)
+_BROWSER_LOG = f"Synthetic owner received 200. Exact response SHA-256 {_PREVIEW_SHA256}\n".encode()
+
+
+@pytest.fixture
+def preview_case(command, request):
+    evidence = {
+        "index.html": _PREVIEW_PAGE, "render.exit": b"0\n",
+        "browser.exit": b"0\n", "browser.log": _BROWSER_LOG,
+        **getattr(request, "param", {}),
+    }
+    manifest = command.run / "verified-inputs.sha256"
+    entries = {}
+    for line in manifest.read_text().splitlines():
+        digest, name = line.split("  ", 1)
+        entries[name] = digest
+    for name, content in evidence.items():
+        (command.run / name).write_bytes(content)
+        entries[name] = _digest(content)
+    pinned_manifest = "".join(f"{digest}  {name}\n" for name, digest in sorted(entries.items())).encode()
+    manifest.write_bytes(pinned_manifest)
+    command.manifest_sha256 = _digest(pinned_manifest)
+    generated = _run(command, **_generated_options(command))
+    current = _run(command)
+    options = dict(
+        expect_sha256=current["receipt_sha256"], generated_review_sha256=generated["receipt_sha256"],
+        local_image_sha256=_IMAGE.removeprefix("sha256:"), page_sha256=_PREVIEW_SHA256,
+    )
+    brief_pin = json.loads((command.run / "joined.json").read_bytes())["brief_sha256"]
+    return current, options, command.state_dir / (brief_pin + ".html")
+
+
+@pytest.mark.parametrize("command", ["continuity"], indirect=True)
+class TestOwnerPreview:
+    @pytest.mark.parametrize("rollback", [False, True])
+    def test_stages_exact_private_page_and_replays_without_writing(self, command, preview_case, rollback):
+        current, options, page = preview_case
+        if rollback:
+            prioritized = _run(command, "prioritize", expect_sha256=current["receipt_sha256"])
+            current = _run(command, "rollback", expect_sha256=prioritized["receipt_sha256"])
+            options["expect_sha256"] = current["receipt_sha256"]
+        before = _snapshot(command.state_dir)
+        inputs = _snapshot(command.run)
+
+        previous_mask = os.umask(0o277 if rollback else 0o077)
+        try:
+            result = _run(command, "preview", **options)
+        finally:
+            os.umask(previous_mask)
+        assert result["receipt_sha256"] == current["receipt_sha256"]
+        assert result["phase"] == current["phase"]
+        assert result["live_dispatch_authorized"] is False
+        assert result["preview"]["filename"] == page.name
+        assert result["preview"]["sha256"] == _PREVIEW_SHA256
+        assert result["preview"]["published"] is False
+        assert page.read_bytes() == _PREVIEW_PAGE
+        assert stat.S_IMODE(page.stat().st_mode) == 0o600
+        staged = _snapshot(command.state_dir)
+        assert {path: data for path, data in staged.items() if path.name != page.name} == before
+        assert len(staged) == len(before) + 1
+        inode = page.stat().st_ino
+        directory_mtime = command.state_dir.stat().st_mtime_ns
+
+        assert _run(command, "preview", **options) == result
+        assert page.stat().st_ino == inode
+        assert command.state_dir.stat().st_mtime_ns == directory_mtime
+        assert _snapshot(command.state_dir) == staged
+        assert _snapshot(command.run) == inputs
+
+    def test_requires_all_pins_and_reserves_page_pin_for_preview(self, command, preview_case):
+        current, options, page = preview_case
+        before = _snapshot(command.state_dir)
+        for pin in ("manifest_sha256", *options):
+            for invalid in (None, "0" * 64):
+                with pytest.raises(ValueError):
+                    _run(command, "preview", **{**options, pin: invalid})
+        for action in ("review", "status", "prioritize"):
+            with pytest.raises(ValueError):
+                _run(command, action, expect_sha256=current["receipt_sha256"], page_sha256=_PREVIEW_SHA256)
+        assert _snapshot(command.state_dir) == before
+        assert not page.exists()
+
+    @pytest.mark.parametrize("preview_case", [
+        pytest.param({"render.exit": b"1\n"}, id="failed-render"),
+        pytest.param({"browser.exit": b"0"}, id="noncanonical-browser-exit"),
+        pytest.param({"browser.log": _BROWSER_LOG.replace(_PREVIEW_SHA256.encode(), b"0" * 64)},
+                     id="wrong-response-digest"),
+        pytest.param({"browser.log": _BROWSER_LOG * 2}, id="duplicate-response-line"),
+        pytest.param({"tests.exit": b"1\n", "tests.log": _transcript(failed=True, failed_case=FIRST)},
+                     id="regressed-test"),
+    ], indirect=True)
+    def test_rejects_pinned_invalid_evidence(self, command, preview_case):
+        _, options, page = preview_case
+        before = _snapshot(command.state_dir)
+        with pytest.raises(ValueError):
+            _run(command, "preview", **options)
+        assert _snapshot(command.state_dir) == before
+        assert not page.exists()
+
+    def test_rejects_page_tampered_after_review(self, command, preview_case):
+        _, options, page = preview_case
+        before = _snapshot(command.state_dir)
+        (command.run / "index.html").write_bytes(b"<!doctype html>\n<title>Changed</title>\n")
+        with pytest.raises(ValueError):
+            _run(command, "preview", **options)
+        assert _snapshot(command.state_dir) == before
+        assert not page.exists()
+
+    @pytest.mark.parametrize("symlink", [False, True])
+    def test_refuses_existing_conflict_or_symlink(self, command, preview_case, tmp_path, symlink):
+        _, options, page = preview_case
+        if symlink:
+            target = tmp_path / "existing.html"
+            target.write_bytes(_PREVIEW_PAGE)
+            target.chmod(0o600)
+            page.symlink_to(target)
+        else:
+            page.write_bytes(b"distinct synthetic page")
+            page.chmod(0o600)
+        before = _snapshot(command.state_dir)
+        with pytest.raises((OSError, ValueError)):
+            _run(command, "preview", **options)
+        assert page.is_symlink() is symlink
+        assert _snapshot(command.state_dir) == before
 
 
 def test_refuses_symlinked_ancestor_before_writing(command, tmp_path):
