@@ -532,7 +532,7 @@ def _save_capture(state, checked, page_pin, browser, *, existing=False):
     return dict(filename=name.name, brief_sha256=brief, sha256=page_pin, published=False)
 
 
-def _first_pass_preview(state, evidence, bundle, outcome, read, page_pin):
+def _first_pass_preview(state, evidence, bundle, outcome, read, page_pin, *, existing=False):
     """Check the original passing export. Never substitute a corrected result."""
     from hermes_cli.factory_comparison import _entries, _transcript
 
@@ -570,10 +570,10 @@ def _first_pass_preview(state, evidence, bundle, outcome, read, page_pin):
         log = checked("tests.log")
         cases, _, failures = _transcript(log, checked("tests.exit"), outcome["selected_tests"])
         require(not failures and log.decode("utf-8").splitlines()[len(cases):-4] in ([], [""]))
-        return _save_capture(state, checked, page_pin, "browser2")
+        return _save_capture(state, checked, page_pin, "browser2", existing=existing)
 
 
-def _follow_up(state, checked, brief, feedback, instructions):
+def _follow_up(state, plan, brief, feedback, instructions):
     """Prepare a private brief for review. No chat content becomes an instruction."""
     from gateway.factory_pilot import is_preview_feedback
 
@@ -594,7 +594,7 @@ def _follow_up(state, checked, brief, feedback, instructions):
     pin = digest(raw)
     require(isinstance(spec, dict) and spec.keys() == {"feedback_sha256", "left", "right"}
             and spec["feedback_sha256"] == pin)
-    source = _arms(document(checked("plan")))
+    source = _arms(document(plan))
     arms = []
     for slot in ("left", "right"):
         arm, text = source[slot], spec[slot]
@@ -745,10 +745,11 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
     staging = args.action == "stage-tests"
     evidence = getattr(args, "test_evidence", None)
     bundle_pin = getattr(args, "test_bundle_sha256", None)
+    follow_up = args.action == "follow-up"
     first = getattr(args, "first_pass_evidence", None)
     require((bundle_pin is not None) == (evidence is not None or first is not None))
     if first is not None:
-        require(args.action == "preview" and evidence is None and not match and paired is None)
+        require(args.action in {"preview", "follow-up"} and evidence is None and not match and paired is None)
         require(_matches(_SHA256, args.page_sha256) and getattr(args, "generated_review_sha256", None) is None)
     if evidence is not None:
         require(args.action == "status" and not match and paired is None)
@@ -781,10 +782,9 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
         generated_pin = getattr(args, "generated_review_sha256", None)
         image_pin = getattr(args, "local_image_sha256", None)
         page_pin = getattr(args, "page_sha256", None)
-        follow_up = args.action == "follow-up"
         for option in ("feedback", "instructions"):
             require((getattr(args, option, None) is not None) == follow_up)
-        if args.action == "preview" or follow_up:
+        if args.action in {"preview", "follow-up"}:
             require(_matches(_SHA256, page_pin) and generated_pin is not None and image_pin is not None)
         elif first is None:
             require(page_pin is None)
@@ -847,7 +847,7 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             _stage_once(fd, Path(details["filename"]), data, existing=not staging)
             lineage["test_bundle"] = details
             if first is not None:
-                lineage["preview"] = _first_pass_preview(fd, first, details, outcome, read, page_pin)
+                lineage["preview"] = _first_pass_preview(fd, first, details, outcome, read, page_pin, existing=follow_up)
             elif evidence is not None:
                 lineage["observed_test"] = _initial_suite(evidence, details, outcome, read)
         if paired is not None:
@@ -865,12 +865,15 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             _save(fd, name, raw, encoded)
         require(_read(name, parent=fd) == encoded)
         comparison = result["comparison"]
-        if args.action == "preview" or follow_up:
+        if args.action in {"preview", "follow-up"}:
             checked = checked_inputs(read, args.manifest_sha256)
-            preview = _stage_preview(fd, checked, comparison, page_pin, existing=follow_up)
-            lineage["preview"] = preview
-            if follow_up:
-                lineage["follow_up"] = _follow_up(fd, checked, preview["brief_sha256"], args.feedback, args.instructions)
+            lineage["preview"] = _stage_preview(fd, checked, comparison, page_pin, existing=follow_up)
+        if follow_up:
+            # Passing originals bind the plan through the verified join. Correction
+            # exports carry their own manifest entry for the same assignment data.
+            plan = read("plan") if first is not None else checked("plan")
+            brief = lineage["preview"]["brief_sha256"]
+            lineage["follow_up"] = _follow_up(fd, plan, brief, args.feedback, args.instructions)
         if result["phase"] == "waiting_for_capacity":
             order = []
         elif comparison is None:
