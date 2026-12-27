@@ -311,12 +311,15 @@ def _transition(args, now, outcome, compare, old):
     return dict(old, phase="rolled_back", restored_from=args.expect_sha256)
 
 
-def _save(directory, name, prior, encoded, *, can_create=None):
-    """Publish a private receipt. A lapsed creation window leaves no claim."""
+def _save(directory, name, prior, encoded, *, can_create=None, exact_mode=False):
+    """Publish a private file. A lapsed creation window leaves no claim."""
     temporary = ".review-" + secrets.token_hex(16)
     fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
     try:
         with os.fdopen(fd, "wb") as stream:
+            if exact_mode:
+                # A restrictive umask must not strand a non-replayable file.
+                os.fchmod(stream.fileno(), 0o600)
             stream.write(encoded)
             stream.flush()
             os.fsync(stream.fileno())
@@ -352,7 +355,7 @@ def _stage_preview(state, checked, comparison, page_pin):
     try:
         info = os.stat(name, dir_fd=state, follow_symlinks=False)
     except FileNotFoundError:
-        _save(state, name, None, page)
+        _save(state, name, None, page, exact_mode=True)
         info = os.stat(name, dir_fd=state, follow_symlinks=False)
     require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
             and info.st_nlink == 1 and info.st_uid == os.fstat(state).st_uid)
