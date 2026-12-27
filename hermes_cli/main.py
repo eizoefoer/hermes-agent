@@ -11478,6 +11478,12 @@ def _add_factory_arguments(factory_parser):
     staging.add_argument("--source-preview", type=Path, help="Original check-context JSON bound to the join")
     staging.add_argument("--test-support", action="append", nargs=2, metavar=("NAME", "FILE"),
                          help="Repeat for each remaining path from the verified source preview and its local copy")
+    staging.add_argument("--test-bundle-sha256", help="Status only. Pin the existing stage-tests archive")
+    staging.add_argument(
+        "--test-evidence", nargs=2, metavar=("DIRECTORY", "MANIFEST_SHA256"),
+        help="Status only. With the same stage-tests inputs and --test-bundle-sha256, match a retained "
+             "Factory initial unittest export and its verified-inputs.sha256 pin. No execution or approval.",
+    )
     observed = factory_parser.add_argument_group(
         "Operator observation for generated join status and paired review ordering",
         "Pin the execution and every selected test in plan order. This reads files as data and cannot attest who ran them.",

@@ -132,6 +132,47 @@ def _test_bundle(args, outcome, read):
                          files={name: digest(data) for name, data in files.items()})
 
 
+def _initial_suite(evidence, bundle, outcome, read):
+    """Correlate the original Factory export with a full bundle, without asserting who ran it."""
+    from hermes_cli.factory_comparison import _entries, _transcript
+
+    directory, manifest = evidence
+    with _directory(Path(directory)) as root:
+        checked = checked_inputs(lambda name: _read(Path(name), parent=root), manifest)
+        original = document(checked("initial-review.json"))
+        require(original["candidate_executed"] is False and original["tests_executed"] is False)
+        refs = original["sha256"]
+        # The operator export and the join receipt serialize the same object differently.
+        joined = checked("joined.json")
+        require(_encode(document(joined)) == _encode(document(read("join/result.json"))))
+        require(refs["joined.json"] == digest(joined))
+        require(checked("plan") == read("plan") and refs["plan"] == digest(read("plan")))
+        patch = checked("join/joined.patch")
+        require(patch == read("join/joined.patch") and refs["join/joined.patch"] == digest(patch))
+        for slot in ("left", "right"):
+            name = f"generation/{slot}/generation.stdout"
+            require(refs[name] == digest(read(name)))
+        require({key[4:]: value for key, value in refs.items() if key.startswith("app/")} == bundle["files"])
+        frozen = _entries(checked("frozen.sha256"))
+        selected = outcome["selected_tests"]
+        for path in selected:
+            require([v for k, v in frozen.items() if k.endswith("/seed/" + path)] == [bundle["files"][path]])
+        log = checked("initial-tests.log")
+        code = checked("initial-tests.exit")
+    cases, failed, failures = _transcript(log, code, selected)
+    tests = []
+    for path in selected:
+        prefix = path.removesuffix(".py") + "."
+        failed_count = sum(case.startswith(prefix) for case in failed)
+        tests.append(dict(path=path, test_sha256=bundle["files"][path],
+                          test_count=sum(case.startswith(prefix) for case in cases),
+                          failed_test_count=failed_count, verdict="fail" if failed_count else "pass"))
+    return dict(origin="retained_initial_suite", ci_verified=False, manifest_sha256=manifest,
+                archive_sha256=bundle["sha256"], log_sha256=digest(log), exit_sha256=digest(code),
+                test_count=len(cases), failed_test_count=len(failed), failure_count=failures,
+                verdict="fail" if failures else "pass", tests=tests)
+
+
 def _observed_test(args, outcome, read):
     """Bind every selected test exit to the reviewed generated pair. Never trust or echo its streams."""
     selected = outcome["selected_tests"]
@@ -646,7 +687,12 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
     require(args.action in ("review", "resume") or args.quota is None)
     require(args.action == "review" or args.expect_sha256)
     staging = args.action == "stage-tests"
-    if staging:
+    evidence = getattr(args, "test_evidence", None)
+    bundle_pin = getattr(args, "test_bundle_sha256", None)
+    require((evidence is None) == (bundle_pin is None))
+    if evidence is not None:
+        require(args.action == "status" and not match and paired is None)
+    if staging or evidence is not None:
         # Reuse every status gate, including any existing held/resumed claim binding.
         from argparse import Namespace
 
@@ -666,7 +712,7 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
         observation = [getattr(args, k, None) for k in
                        ("execution", "execution_sha256", "selected_test_file", "selected_test_sha256")]
         extra_tests = getattr(args, "additional_selected_test", None)
-        observe = not staging and (any(v is not None for v in observation) or extra_tests is not None)
+        observe = not staging and evidence is None and (any(v is not None for v in observation) or extra_tests is not None)
         if observe:
             require(args.action == "status" and all(v is not None for v in observation))
         generated_pin = getattr(args, "generated_review_sha256", None)
@@ -730,11 +776,15 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             lineage["local_execution"] = verify_local_execution(
                 lambda name: _read(Path(name), parent=inputs), verified, image_pin,
             )
-        if staging:
+        if staging or evidence is not None:
             require(result["phase"] == "review_required" and result is old)
             data, details = _test_bundle(args, outcome, read)
-            _stage_once(fd, Path(details["filename"]), data)
+            if not staging:
+                require(details["sha256"] == bundle_pin)
+            _stage_once(fd, Path(details["filename"]), data, existing=not staging)
             lineage["test_bundle"] = details
+            if not staging:
+                lineage["observed_test"] = _initial_suite(evidence, details, outcome, read)
         if paired is not None:
             # Finish all matching under the guided lock, before the existing
             # compare-and-replace. Never write to the control or source inputs.
