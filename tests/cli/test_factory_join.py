@@ -9,6 +9,7 @@ import pytest
 from hermes_cli import factory_review, private_preview
 from hermes_cli.factory_budget import assess_budget
 from tests.cli.test_factory_budget import NOW, receipt
+from tests.cli.test_factory_outcome import _fixture as _generation_files
 
 
 def _digest(data):
@@ -282,3 +283,121 @@ def test_build_claim_arguments_require_existing_join_status(join):
     with pytest.raises(ValueError):
         _run(join, "status", expect_sha256="0" * 64, **args)
     assert _snapshot(join.run.parent) == before
+
+
+def _git_blob_id(content):
+    return hashlib.sha1(f"blob {len(content)}\0".encode() + content).hexdigest()
+
+
+def _generated_join(join, *, different_worker_output=False):
+    run = join.run.with_name("generated")
+    run.mkdir(mode=0o700)
+    join_path = join.run.rename(run / "join")
+    files = _generation_files()
+    for name, data in files.items():
+        path = run / name
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    generation_plan = json.loads(files["plan"])
+    plan = json.loads((join_path / "plan.json").read_bytes())
+    result = json.loads((join_path / "result.json").read_bytes())
+    batch = json.loads((join_path / "build-batch.json").read_bytes())
+    first_arm = generation_plan["arms"][0]
+    identity = {key: first_arm[key] for key in ("task_id", "base", "brief_sha256", "preview_sha256")}
+    identity.update(units=None, generation_batch_sha256=_digest(files["generation/generation-batch.json"]))
+    if "output_repair" in generation_plan["budget"]:
+        identity["output_repair"] = generation_plan["budget"]["output_repair"]
+    plan.update(identity, expected_tree=None)
+    result.update(identity)
+
+    patches = {}
+    for arm in generation_plan["arms"]:
+        slot, path = arm["slot"], arm["path"]
+        source = arm["source"].encode()
+        output = files[f"generation/{slot}/generation.stdout"]
+        if different_worker_output and slot == "left":
+            output = output.replace(b"return 0", b"return 9")
+        appended = b"\n\n" + output
+        content = source + appended
+        old_oid, new_oid = _git_blob_id(source), _git_blob_id(content)
+        lines = appended.splitlines(keepends=True)
+        header = (f"diff --git a/{path} b/{path}\nindex {old_oid}..{new_oid} 100644\n"
+                  f"--- a/{path}\n+++ b/{path}\n@@ -1 +1,{1 + len(lines)} @@\n").encode()
+        patch = header + b" " + source + b"".join(b"+" + line for line in lines)
+        patches[slot] = patch
+        batch["jobs"][slot]["value"] = dict(paths=[path], sha256=_digest(patch),
+                                            content_sha256=_digest(content))
+        (join_path / f"{slot}.patch").write_bytes(patch)
+
+    (join_path / "plan.json").write_bytes(_json(plan))
+    (join_path / "build-batch.json").write_bytes(_json(batch))
+    checkpoint_names = ("plan.json", "build.started", "build-batch.json", "left.patch", "right.patch")
+    checkpoint_pins = {name: _digest((join_path / name).read_bytes()) for name in checkpoint_names}
+    patch = patches["left"] + patches["right"]
+    (join_path / "joined.patch").write_bytes(patch)
+    result.update(checkpoint_sha256=_digest(json.dumps(checkpoint_pins, sort_keys=True).encode()),
+                  patch_sha256=_digest(patch))
+    result_bytes = _json(result)
+    (join_path / "result.json").write_bytes(result_bytes)
+    return Namespace(**dict(vars(join), run=run, join_sha256=_digest(result_bytes),
+                            generation_plan_sha256=_digest(files["plan"])))
+
+
+def test_generated_join_reviews_and_rechecks_both_original_workers(join):
+    args = _generated_join(join)
+    reviewed = _run(args)
+    assert reviewed["phase"] == reviewed["state"] == "review_required"
+    assert reviewed["live_dispatch_authorized"] is False
+    assert reviewed["comparison"] is None
+    assert reviewed["order"] == ["test_left.py", "test_right.py"]
+    outcome = reviewed["outcome"]
+    assert outcome["kind"] == "generated_join"
+    assert outcome["candidate_executed"] is outcome["tests_executed"] is False
+    plan_pin = _digest((args.run / "join/plan.json").read_bytes())
+    assert outcome["plan_sha256"] == plan_pin
+    assert set(args.state_dir.iterdir()) == {args.state_dir / f"{plan_pin}.json"}
+    assert set(outcome["workers"]) == {"left", "right"}
+    generation = outcome["generation"]
+    assert generation["plan_sha256"] == args.generation_plan_sha256
+    assert generation["batch_sha256"] == _digest((args.run / "generation/generation-batch.json").read_bytes())
+    for arm in json.loads((args.run / "plan").read_bytes())["arms"]:
+        slot = arm["slot"]
+        worker = outcome["workers"][slot]
+        generated_worker = generation["workers"][slot]
+        evidence = args.run / "generation" / slot
+        output = (evidence / "generation.stdout").read_bytes()
+        assert worker["path"] == arm["path"]
+        assert worker["patch_sha256"] == _digest((args.run / "join" / f"{slot}.patch").read_bytes())
+        assert worker["content_sha256"] == _digest(arm["source"].encode() + b"\n\n" + output)
+        assert generated_worker["output_sha256"] == _digest(output)
+        assert generated_worker["observed_inspection_sha256"] == {
+            kind: _digest((evidence / f"generation.{kind}.json").read_bytes())
+            for kind in ("inspect", "after")
+        }
+    before = _snapshot(args.state_dir)
+    assert _run(args) == reviewed
+    assert _run(args, "status", expect_sha256=reviewed["receipt_sha256"]) == reviewed
+    assert _snapshot(args.state_dir) == before
+
+    inspection = args.run / "generation/left/generation.after.json"
+    inspection.write_bytes(inspection.read_bytes() + b"\n")
+    with pytest.raises(ValueError):
+        _run(args, "status", expect_sha256=reviewed["receipt_sha256"])
+    assert _snapshot(args.state_dir) == before
+
+
+def test_generated_join_rejects_repinned_patch_from_different_output(join):
+    args = _generated_join(join, different_worker_output=True)
+    with pytest.raises(ValueError):
+        _run(args)
+    assert not list(args.state_dir.iterdir())
+
+
+def test_generated_join_requires_explicit_generation_opt_in(join):
+    args = _generated_join(join)
+    with pytest.raises(ValueError):
+        _run(args, generation_plan_sha256=None)
+    with pytest.raises(ValueError):
+        _run(args, run=args.run / "join", generation_plan_sha256=None)
+    assert not list(args.state_dir.iterdir())
