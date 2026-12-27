@@ -11441,7 +11441,7 @@ def _add_factory_arguments(factory_parser):
     factory_parser.add_argument("--quota-sha256", help="Independent pin of --quota")
     factory_parser.add_argument("--previous-quota", type=Path, help="Original blocking receipt, only for resume")
     factory_parser.add_argument("--worker-plan", type=Path, help="Original admitted worker plan for join status")
-    factory_parser.add_argument("--build-claim", type=Path, help="Claimed capacity.json or resume.json beside its hold")
+    factory_parser.add_argument("--build-claim", type=Path, help="Claimed capacity.json or resume.json beside its hold. Budgeted join reviews require this, its pin and --worker-plan on status")
     factory_parser.add_argument("--build-claim-sha256", help="Independent claim pin. Supply all three for read-only lineage")
     factory_parser.add_argument(
         "--require-worker-files", action="store_true",
