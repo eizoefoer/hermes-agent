@@ -999,6 +999,103 @@ def _captured_archive_pin(join, tests):
     return _digest(bundle.getvalue())
 
 
+@pytest.fixture
+def staged_test_inputs(join, tmp_path, request):
+    from tests.cli.test_factory_review import _local_inspections
+
+    files = _generation_files(with_initial=False)
+    plan = json.loads(files["plan"])
+    tests = {"test_left.py": b"assert True\n", "test_right.py": b"assert 1\n"}
+    support = {"helper.py": b"VALUE = 1\n"}
+    file_map = {arm["path"]: arm["source_sha256"] for arm in plan["arms"]}
+    file_map.update({name: _digest(data) for name, data in (tests | support).items()})
+    context_pin = _digest(json.dumps(file_map, sort_keys=True).encode())
+    assembly = json.loads((join.run / "plan.json").read_bytes())
+    result = json.loads((join.run / "result.json").read_bytes())
+    preview = {key: assembly[key] for key in ("context_path", "context_sha256")}
+    preview.update({key: plan["arms"][0][key] for key in ("base", "task_id", "brief_sha256")})
+    preview.update(assignments=assembly["assignments"], review_plan=result["review_plan"],
+                   file_sha256=file_map, context_files_sha256=context_pin)
+    preview_path = tmp_path / "source-preview.json"
+    preview_path.write_bytes(_json(preview))
+    for arm in plan["arms"]:
+        arm["preview_sha256"] = _digest(preview_path.read_bytes())
+    _bind_generation_plan(files, plan)
+    _local_inspections(files, "")
+    context_mode = getattr(request, "param", "current")
+    if context_mode == "legacy":
+        assembly.pop("context_files_sha256")
+        result.pop("context_files_sha256")
+    else:
+        value = "0" * 64 if context_mode == "mismatch" else context_pin
+        assembly["context_files_sha256"] = result["context_files_sha256"] = value
+    (join.run / "plan.json").write_bytes(_json(assembly))
+    (join.run / "result.json").write_bytes(_json(result))
+    join = _generated_join(join, files=files)
+    review = _run(join)
+    paths = {}
+    for name, data in (tests | support).items():
+        path = tmp_path / name
+        path.write_bytes(data)
+        paths[name] = path
+    options = dict(expect_sha256=review["receipt_sha256"],
+                   local_image_sha256=_IMAGE.removeprefix("sha256:"), source_preview=preview_path,
+                   selected_test_file=paths["test_left.py"], selected_test_sha256=file_map["test_left.py"],
+                   additional_selected_test=[(paths["test_right.py"], file_map["test_right.py"])],
+                   test_support=[("helper.py", paths["helper.py"])])
+    return join, options, tests | support
+
+
+def test_stage_tests_builds_deterministic_original_join_bundle(staged_test_inputs):
+    join, options, unchanged = staged_test_inputs
+    result = _run(join, "stage-tests", **options)
+    bundle = result["test_bundle"]
+    assert bundle["filename"] == join.join_sha256 + ".tests.tar"
+    raw = (join.state_dir / bundle["filename"]).read_bytes()
+    assert bundle["sha256"] == _digest(raw)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        assert archive.getnames() == sorted([*unchanged, "left.py", "right.py"])
+        for name, content in unchanged.items():
+            assert archive.extractfile(name).read() == content
+        for member in archive.getmembers():
+            assert member.isfile() and member.mode == 0o644
+    assert _run(join, "stage-tests", **options)["test_bundle"] == bundle
+    assert result["outcome"]["tests_executed"] is False
+    assert result["outcome"]["candidate_executed"] is False
+
+
+@pytest.mark.parametrize("staged_test_inputs", ["legacy", "mismatch"], indirect=True)
+def test_stage_tests_accepts_legacy_map_pin_but_refuses_mismatched_assembly(staged_test_inputs, request):
+    join, options, _ = staged_test_inputs
+    if request.node.callspec.params["staged_test_inputs"] == "legacy":
+        bundle = _run(join, "stage-tests", **options)["test_bundle"]
+        assert _digest((join.state_dir / bundle["filename"]).read_bytes()) == bundle["sha256"]
+    else:
+        with pytest.raises(ValueError):
+            _run(join, "stage-tests", **options)
+        assert not (join.state_dir / (join.join_sha256 + ".tests.tar")).exists()
+
+
+@pytest.mark.parametrize("defect", ["preview", "support", "test", "unsafe", "mode", "execution"])
+def test_stage_tests_refuses_invalid_inputs_without_bundle(staged_test_inputs, defect):
+    join, options, _ = staged_test_inputs
+    if defect == "preview":
+        options["source_preview"].write_bytes(options["source_preview"].read_bytes() + b" ")
+    elif defect == "support":
+        options["test_support"][0][1].write_bytes(b"changed\n")
+    elif defect == "test":
+        options["selected_test_file"].write_bytes(b"changed\n")
+    elif defect == "unsafe":
+        options["test_support"] = [("../helper.py", options["test_support"][0][1])]
+    elif defect == "mode":
+        join.state_dir.chmod(0o755)
+    else:
+        options["execution"] = join.run.parent / "execution.json"
+    with pytest.raises((ValueError, OSError)):
+        _run(join, "stage-tests", **options)
+    assert not (join.state_dir / (join.join_sha256 + ".tests.tar")).exists()
+
+
 def _captured_test(join, *, exit_code=0):
     selected_test = join.run.parent / "test_left.py"
     test_bytes = b"assert True\n"

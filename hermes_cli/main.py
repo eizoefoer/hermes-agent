@@ -11425,8 +11425,8 @@ def cmd_completion(args, parser=None):
 
 
 def _add_factory_arguments(factory_parser):
-    factory_parser.add_argument("action", choices=["review", "status", "preview", "follow-up", "resume", "prioritize", "rollback"],
-                                help="Review, inspect, stage a private preview or follow-up brief, resume a hold or change review order")
+    factory_parser.add_argument("action", choices=["review", "status", "stage-tests", "preview", "follow-up", "resume", "prioritize", "rollback"],
+                                help="Review, inspect, stage tests or a preview, prepare feedback, resume or change review order")
     factory_parser.add_argument("--run", required=True, type=Path, help="Read-only correction, commit join or generated run directory")
     evidence = factory_parser.add_mutually_exclusive_group(required=True)
     evidence.add_argument("--manifest-sha256", help="Independent pin of a correction's verified-inputs.sha256")
@@ -11469,6 +11469,15 @@ def _add_factory_arguments(factory_parser):
     )
     follow.add_argument("--feedback", type=Path, help="Saved Factory feedback named <original brief digest>.json")
     follow.add_argument("--instructions", type=Path, help="Operator JSON with feedback_sha256 and new left and right instructions")
+    staging = factory_parser.add_argument_group(
+        "Stage a private test bundle",
+        "stage-tests requires generated join status pins, local image, original source preview and selected test "
+        "files in plan order. Include every unchanged helper. Writes <join digest>.tests.tar (up to 1 MiB) "
+        "without extracting or running code. This is not an execution receipt.",
+    )
+    staging.add_argument("--source-preview", type=Path, help="Original check-context JSON bound to the join")
+    staging.add_argument("--test-support", action="append", nargs=2, metavar=("NAME", "FILE"),
+                         help="Repeat for each remaining path from the verified source preview and its local copy")
     observed = factory_parser.add_argument_group(
         "Operator observation for generated join status and paired review ordering",
         "Pin the execution and every selected test in plan order. This reads files as data and cannot attest who ran them.",
