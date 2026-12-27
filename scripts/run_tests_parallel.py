@@ -516,15 +516,18 @@ def _load_durations(repo_root: Path) -> dict[str, float]:
 def _save_durations(
     file_times: List[Tuple[Path, float]],
     repo_root: Path,
+    *,
+    merge_existing: bool = True,
 ) -> None:
     """Write the duration cache so future ``--slice`` runs can use it.
 
-    Merges with any existing cache so entries from files not in the
-    current run (e.g. from a different slice) are preserved. Keys are
+    By default, preserve entries from files outside the current run.
+    CI slices upload only their own measurements so restored values
+    cannot overwrite a different slice's new measurements. Keys are
     repo-relative paths so the cache is portable across checkouts
     and CI runners.
     """
-    data: dict[str, float] = _load_durations(repo_root)
+    data: dict[str, float] = _load_durations(repo_root) if merge_existing else {}
     for f, t in file_times:
         key = _format_file(f, repo_root)
         data[key] = round(t, 3)
@@ -801,7 +804,8 @@ def main() -> int:
     # Locally, _save_durations merges with any existing cache so entries
     # from previous runs aren't lost.
     if file_times:
-        _save_durations(file_times, repo_root)
+        ci_slice = slice_index is not None and os.environ.get("GITHUB_ACTIONS") == "true"
+        _save_durations(file_times, repo_root, merge_existing=not ci_slice)
         print(f"  Durations cached to {_DURATIONS_FILE} ({len(file_times)} files)")
 
     # Per-file time distribution (throwaway diagnostic — shows how

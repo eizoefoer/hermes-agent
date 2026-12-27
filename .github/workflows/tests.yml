@@ -117,15 +117,16 @@ jobs:
         with:
           pattern: test-durations-slice-*
           path: durations
-          merge-multiple: true
+          # Each artifact contains the same filename. Keep the slice directories.
+          merge-multiple: false
 
       - name: Merge into single durations file
         run: |
           python3 -c "
-          import json, glob, os
+          import json
           merged = {}
-          for f in glob.glob('durations/*test_durations.json'):
-            with open(f) as fh:
+          for i in range(1, 7):
+            with open(f'durations/test-durations-slice-{i}/test_durations.json') as fh:
               merged.update(json.load(fh))
           with open('test_durations.json', 'w') as fh:
             json.dump(merged, fh, indent=2, sort_keys=True)
