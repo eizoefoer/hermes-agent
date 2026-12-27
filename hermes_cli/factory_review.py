@@ -765,6 +765,9 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
     root = args.state_dir.absolute()
     source = args.run.absolute()
     require(not root.is_relative_to(source) and not source.is_relative_to(root))
+    if first is not None:
+        export = Path(first[0]).absolute()
+        require(not root.is_relative_to(export) and not export.is_relative_to(root))
     with _directory(root) as fd, _directory(source) as inputs:
         info = os.fstat(fd)
         require(info.st_uid == get_effective_uid() and not info.st_mode & 0o077)
