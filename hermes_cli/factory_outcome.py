@@ -275,17 +275,19 @@ def verify_local_execution(read, outcome, image_sha256):
             pin = worker["observed_inspection_sha256"][kind]
             raw = _evidence(read, f"generation/{slot}/generation.{kind}.json", digest=pin)
             container, = _json(raw, "local worker inspection")
-            host, config = container["HostConfig"], container["Config"]
-            if (container["Image"] != image or container["Path"] != "/usr/bin/env"
-                    or container["Args"] != args or config["Cmd"] != args
-                    or config["Entrypoint"] != ["/usr/bin/env"] or config["Image"] != image
-                    or config["User"] != "65534:65534" or container["Mounts"] != []
-                    or host["NetworkMode"] != "none" or set(container["NetworkSettings"]["Networks"]) != {"none"}
-                    or host["PidMode"] != "" or host["IpcMode"] != "private"
-                    or host["ReadonlyRootfs"] is not True or host["Privileged"] is not False
-                    or host["CapDrop"] != ["ALL"] or host["SecurityOpt"] != ["no-new-privileges"]
-                    or host["Tmpfs"] != {"/tmp": "rw,nosuid,nodev,noexec,size=64m"}
-                    or host["Memory"] != 2**31 or host["NanoCpus"] != 2_000_000_000 or host["PidsLimit"] != 32
+            host, config = container["HostConfig"], container.get("Config")
+            network = container.get("NetworkSettings")
+            if (not isinstance(config, dict) or not isinstance(network, dict)
+                    or not isinstance(network.get("Networks"), dict) or set(network["Networks"]) != {"none"}
+                    or container["Image"] != image or container.get("Path") != "/usr/bin/env"
+                    or container.get("Args") != args or config.get("Cmd") != args
+                    or config.get("Entrypoint") != ["/usr/bin/env"] or config.get("Image") != image
+                    or config.get("User") != "65534:65534" or container.get("Mounts") != []
+                    or host.get("NetworkMode") != "none" or host.get("PidMode") != "" or host.get("IpcMode") != "private"
+                    or host.get("ReadonlyRootfs") is not True or host.get("Privileged") is not False
+                    or host.get("CapDrop") != ["ALL"] or host.get("SecurityOpt") != ["no-new-privileges"]
+                    or host.get("Tmpfs") != {"/tmp": "rw,nosuid,nodev,noexec,size=64m"}
+                    or host.get("Memory") != 2**31 or host.get("NanoCpus") != 2_000_000_000 or host.get("PidsLimit") != 32
                     or any(host.get(k) for k in ("Binds", "Mounts", "VolumesFrom", "Devices", "DeviceRequests", "CapAdd"))):
                 raise ValueError("offline invocation or isolation mismatch")
         execution[slot] = dict(route="offline_container", image=image, runtime=runtime, model_path=model,
