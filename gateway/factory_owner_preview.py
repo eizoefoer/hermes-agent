@@ -23,11 +23,14 @@ _LOG = logging.getLogger(__name__)
 
 
 def _read_result():
+    effective_uid = getattr(os, "geteuid", None)
+    if effective_uid is None or not hasattr(os, "O_NOFOLLOW"):
+        raise RuntimeError("Private result delivery requires local file ownership checks.")
     path = Path(__file__).with_name("result.json")
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1024
-                or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+                or info.st_uid != effective_uid() or info.st_mode & 0o077):
             raise ValueError("Expected a private operator receipt.")
         record = json.loads(stream.read(1025))
     if set(record) != {"owner_id", "bot_id", "brief_sha256", "url"}:
