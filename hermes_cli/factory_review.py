@@ -92,22 +92,29 @@ def _test_tar(files):
     return buf.getvalue()
 
 
-def _test_bundle(args, outcome, read):
-    """Package an entire pinned context. Only the operator supplies filesystem paths."""
-    files = _test_files(args, outcome, read)
-    assembly = document(read("join/plan.json"))
-    raw = _read(args.source_preview)
+def _context_map(raw, assembly, selection, plan):
+    """The original source preview pins the map even on joins predating its separate digest."""
     require(digest(raw) == assembly["preview_sha256"])
     preview = document(raw)
     require(all(preview[key] == assembly[key] for key in (
         "assignments", "task_id", "base", "brief_sha256", "context_path", "context_sha256",
-    )) and preview["review_plan"] == document(read("join/result.json"))["review_plan"])
+    )) and preview["review_plan"] == selection)
     pins = preview["file_sha256"]
-    require(isinstance(pins, dict) and len(pins) <= 256)
-    require(digest(json.dumps(pins, sort_keys=True).encode()) ==
-            preview["context_files_sha256"] == assembly["context_files_sha256"])
-    for arm in document(read("plan"))["arms"]:
+    require(isinstance(pins, dict))
+    context = digest(json.dumps(pins, sort_keys=True).encode())
+    require(preview["context_files_sha256"] == context == assembly.get("context_files_sha256", context))
+    for arm in plan["arms"]:
         require(pins[arm["path"]] == arm["source_sha256"])
+    return pins, context
+
+
+def _test_bundle(args, outcome, read):
+    """Package an entire pinned context. Only the operator supplies filesystem paths."""
+    files = _test_files(args, outcome, read)
+    assembly = document(read("join/plan.json"))
+    selection = document(read("join/result.json"))["review_plan"]
+    pins, _ = _context_map(_read(args.source_preview), assembly, selection, document(read("plan")))
+    require(len(pins) <= 256)
     for path in outcome["selected_tests"]:
         require(pins[path] == digest(files[path]))
     for name, source in getattr(args, "test_support", None) or ():
@@ -519,17 +526,7 @@ def _match_inputs(read, outcome, observation):
     selection = document(read("join/result.json"))["review_plan"]
     if "context_files_sha256" not in assembly:
         # Earlier joins pinned the complete file map through the source preview.
-        raw = read("preview")
-        require(digest(raw) == assembly["preview_sha256"])
-        preview = document(raw)
-        require(all(preview[key] == assembly[key] for key in (
-            "assignments", "task_id", "base", "brief_sha256", "context_path", "context_sha256",
-        )) and preview["review_plan"] == selection)
-        files = preview["file_sha256"]
-        context = digest(json.dumps(files, sort_keys=True).encode())
-        require(preview["context_files_sha256"] == context)
-        for arm in plan["arms"]:
-            require(files[arm["path"]] == arm["source_sha256"])
+        files, context = _context_map(read("preview"), assembly, selection, plan)
         for row in observation.get("tests", [observation]):
             require(files[row["path"]] == row["test_sha256"])
         assembly["context_files_sha256"] = context
