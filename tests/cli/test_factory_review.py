@@ -194,3 +194,11 @@ def test_refuses_symlinked_ancestor_before_writing(command, tmp_path):
     with pytest.raises((OSError, ValueError)):
         _run(command, state_dir=other / "state")
     assert not list(command.state_dir.iterdir())
+
+
+def test_without_effective_uid_refuses_before_writing(command, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.delattr(factory_review.os, "geteuid", raising=False)
+        with pytest.raises(ValueError, match="POSIX"):
+            _run(command)
+    assert not list(command.state_dir.iterdir())

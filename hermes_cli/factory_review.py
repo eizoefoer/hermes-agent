@@ -164,6 +164,9 @@ def _save(directory, name, prior, encoded):
 
 def run(args, *, now):
     """Recheck inputs on every read and serialize same-state operator handoff."""
+    get_effective_uid = getattr(os, "geteuid", None)
+    if get_effective_uid is None or os.name != "posix":
+        raise ValueError("Factory review requires POSIX file ownership and locking")
     import fcntl
 
     require((args.quota is None) == (args.quota_sha256 is None))
@@ -175,7 +178,7 @@ def run(args, *, now):
     require(not root.is_relative_to(source) and not source.is_relative_to(root))
     with _directory(root) as fd, _directory(source) as inputs:
         info = os.fstat(fd)
-        require(info.st_uid == os.geteuid() and not info.st_mode & 0o077)
+        require(info.st_uid == get_effective_uid() and not info.st_mode & 0o077)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         outcome, compare = collect(args, inputs)
         name = Path(outcome["plan_sha256"] + ".json")
