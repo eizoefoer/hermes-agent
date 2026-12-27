@@ -1659,3 +1659,80 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
         _request_build(directory, operation, pin, "reserved")
         assert operation.result(timeout=5) is False
         assert phases == expected_phases
+
+
+def _retained_suite_evidence(staged_test_inputs, *, failed):
+    join, options, _ = staged_test_inputs
+    bundle = _run(join, "stage-tests", **options)["test_bundle"]
+    raw = (join.state_dir / bundle["filename"]).read_bytes()
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        apps = {member.name: archive.extractfile(member).read() for member in archive.getmembers()}
+    files = {
+        "plan": (join.run / "plan").read_bytes(),
+        "joined.json": (join.run / "join/result.json").read_bytes(),
+        "join/joined.patch": (join.run / "join/joined.patch").read_bytes(),
+        **{f"generation/{slot}/generation.stdout":
+           (join.run / f"generation/{slot}/generation.stdout").read_bytes()
+           for slot in ("left", "right")},
+        **{f"app/{name}": data for name, data in apps.items()},
+    }
+    files["initial-review.json"] = _json(dict(
+        candidate_executed=False, tests_executed=False,
+        sha256={name: _digest(data) for name, data in files.items()},
+    ))
+    files["frozen.sha256"] = "".join(
+        f"{_digest(apps[name])}  proj/seed/{name}\n"
+        for name in ("test_left.py", "test_right.py")
+    ).encode()
+    lines = ["test_left (test_left.Example.test_left) ... ok",
+             "test_right (test_right.Example.test_right) ... " + ("FAIL" if failed else "ok"), ""]
+    if failed:
+        lines += ["=" * 70, "FAIL: test_right (test_right.Example.test_right)",
+                  "-" * 70, "AssertionError: private synthetic log", ""]
+    lines += ["-" * 70, "Ran 2 tests in 0.001s", "",
+              "FAILED (failures=1)" if failed else "OK", ""]
+    files["initial-tests.log"] = "\n".join(lines).encode()
+    files["initial-tests.exit"] = b"1\n" if failed else b"0\n"
+    manifest = "".join(f"{_digest(data)}  {name}\n" for name, data in sorted(files.items())).encode()
+    evidence = join.run.parent / "retained-evidence"
+    for name, data in {**files, "verified-inputs.sha256": manifest}.items():
+        path = evidence / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return join, dict(options, test_bundle_sha256=bundle["sha256"],
+                      test_evidence=(evidence, _digest(manifest)))
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_status_projects_retained_initial_suite_without_disclosing_log(staged_test_inputs, failed):
+    join, options = _retained_suite_evidence(staged_test_inputs, failed=failed)
+    before = _snapshot(join.run.parent)
+    status = _run(join, "status", **options)
+    observed = status["observed_test"]
+    assert observed["origin"] == "retained_initial_suite"
+    assert observed["verdict"] == ("fail" if failed else "pass")
+    assert observed["test_count"] == 2
+    assert observed["failure_count"] == int(failed)
+    assert observed["ci_verified"] is False
+    assert "private synthetic log" not in json.dumps(status)
+    assert _snapshot(join.run.parent) == before
+
+
+@pytest.mark.parametrize("defect", ["bundle_pin", "manifest_pin", "missing_log", "changed_log", "missing_bundle"])
+def test_status_refuses_missing_or_mismatched_retained_evidence_without_writes(staged_test_inputs, defect):
+    join, options = _retained_suite_evidence(staged_test_inputs, failed=True)
+    evidence, pin = options["test_evidence"]
+    if defect == "bundle_pin":
+        options["test_bundle_sha256"] = "0" * 64
+    elif defect == "manifest_pin":
+        options["test_evidence"] = (evidence, "0" * 64)
+    elif defect == "missing_log":
+        (evidence / "initial-tests.log").unlink()
+    elif defect == "changed_log":
+        (evidence / "initial-tests.log").write_bytes(b"changed\n")
+    else:
+        (join.state_dir / (join.join_sha256 + ".tests.tar")).unlink()
+    before = _snapshot(join.run.parent)
+    with pytest.raises((ValueError, OSError)):
+        _run(join, "status", **options)
+    assert _snapshot(join.run.parent) == before
