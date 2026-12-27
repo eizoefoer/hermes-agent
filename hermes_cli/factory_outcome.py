@@ -7,7 +7,7 @@ import json
 import math
 import re
 
-from hermes_cli.factory_comparison import _worker_edit
+from hermes_cli.factory_comparison import _worker_edit, require
 
 
 _SLOTS = ("left", "right")
@@ -410,20 +410,94 @@ def _verify_append_patch(path, source, content, patch):
         raise ValueError("patch differs from the canonical generated append")
 
 
-def _join_generation(read, join_plan, plan_sha256):
+def _record_pin(row):
+    return sha256(_record(row).encode()).hexdigest()
+
+
+def _lesson_binding(item, task, pin):
+    """Check the direct offline repair observation and its assignment-specific review."""
+    proposal = item["lesson_proposal"]
+    lesson = proposal["lesson"]
+    evidence = lesson["offline_provenance"]
+    delta = evidence["comparison"]
+    text = lesson["text"]
+    failed, passed = lesson["failed_receipt_sha256"], lesson["passed_receipt_sha256"]
+    require(proposal["scope"] == "offline_factory_repair_observation" and proposal["state"] == "review_required")
+    require(proposal["manifest_sha256"] == _record_pin(evidence)
+            and evidence["live_dispatch_authorized"] is False and evidence["outcomes_verified_by_ci"] is False)
+    require(isinstance(delta["fixed"], list) and delta["fixed"] and isinstance(evidence["tests"], dict)
+            and set(delta["fixed"]) <= evidence["tests"].keys()
+            and delta["regressed"] == [] and delta["still_failing"] == [])
+    require(_matches(_SHA256, failed) and _matches(_SHA256, passed) and failed != passed
+            and failed == delta["previous_execution_sha256"] and passed == evidence["execution_sha256"])
+    require(lesson["task_id"] != task and all(_matches(r"[a-z0-9]+(?:-[a-z0-9]+)*", lesson[k])
+                                                for k in ("task_id", "lesson_id")))
+    require(isinstance(text, str) and text.strip() and text.isprintable() and len(text.encode()) <= 1024)
+
+    review = item["lesson_review"]
+    author, reviewer = proposal["author"], review["reviewer"]
+    require(all(isinstance(name, str) and name.isprintable() and name.strip() == name
+                and 0 < len(name) <= 100 for name in (author, reviewer)) and author.casefold() != reviewer.casefold())
+    proposal_pin = _record_pin(proposal)
+    require(pin == item["lesson_review_sha256"] == _record_pin(review))
+    require(review["live_dispatch_authorized"] is False and review == dict(
+        reviewer=reviewer, task=task, slot=item["slot"], path=item["paths"][0],
+        instruction_sha256=sha256(item["instruction"].encode()).hexdigest(),
+        proposal_sha256=proposal_pin, verdict="approve", state="review_required", live_dispatch_authorized=False))
+    return dict(lesson_review_sha256=pin, lesson_proposal_sha256=proposal_pin,
+                reference_sha256=sha256(text.encode()).hexdigest())
+
+
+def _join_lesson(read, arms, pin):
+    """Verify one previously reviewed input. This grants no authority to select or run it."""
+    task = arms["left"]["task_id"]
+    raw = _evidence(read, "generation/brief.json", digest=arms["left"]["brief_sha256"])
+    brief = _json(raw, "lesson brief")
+    require(brief.keys() == {"task_id", "output_format", "arms"} and brief["task_id"] == task
+            and brief["output_format"] == "function-v1" and isinstance(brief["arms"], list)
+            and len(brief["arms"]) == 2 and {item["slot"] for item in brief["arms"]} == set(_SLOTS))
+    binding = None
+    for item in brief["arms"]:
+        slot = item["slot"]
+        arm = arms[slot]
+        instruction = arm["instruction"]
+        require(item["paths"] == [arm["path"]] and item["instruction"] == instruction
+                and instruction.isprintable() and len(instruction.encode()) <= 2048)
+        fields = {"slot", "paths", "instruction"}
+        expected = {"base", "brief_sha256", "instruction", "live_dispatch_authorized", "output_format",
+                    "path", "preview_sha256", "slot", "source", "source_sha256", "state", "task_id"}
+        if "lesson_proposal" in item:
+            require(binding is None)
+            fields.update({"lesson_proposal", "lesson_review", "lesson_review_sha256"})
+            pins = _lesson_binding(item, task, pin)
+            require(pins.items() <= arm.items() and arm["reference"] == item["lesson_proposal"]["lesson"]["text"])
+            expected.update(pins)
+            expected.add("reference")
+            binding = dict(slot=slot, **pins)
+        require(item.keys() == fields and arm.keys() == expected)
+    require(binding is not None)
+    return binding
+
+
+def _join_generation(read, join_plan, plan_sha256, lesson_pin):
     outcome = verify_outcome(read, plan_sha256=plan_sha256, batch_sha256=join_plan["generation_batch_sha256"])
     plan = _json(_evidence(read, "plan", limit=2**20, digest=plan_sha256), "generation plan")
     if plan["budget"].get("output_repair") != join_plan.get("output_repair"):
         raise ValueError("generation and join repair budgets differ")
+    arms = _arms(plan)
+    lesson = None
+    if lesson_pin is not None:
+        require("output_repair" not in plan["budget"])
+        lesson = _join_lesson(read, arms, lesson_pin)
     edits = {}
-    for slot, arm in _arms(plan).items():
+    for slot, arm in arms.items():
         if (any(arm[key] != join_plan[key] for key in ("task_id", "base", "brief_sha256", "preview_sha256"))
                 or [arm["path"]] != join_plan["assignments"][slot]):
             raise ValueError("generation and join assignments differ")
         output = _evidence(read, f"generation/{slot}/generation.stdout", limit=16384,
                            digest=outcome["workers"][slot]["output_sha256"])
-        edits[slot] = (arm["source"].encode(), _worker_edit(arm, output))
-    return outcome, edits
+        edits[slot] = (arm["source"].encode(), _worker_edit(arm, output, reviewed_lesson=lesson))
+    return outcome, edits, lesson
 
 
 def _join_workers(plan, files, *, edits=None):
@@ -464,7 +538,7 @@ def _join_workers(plan, files, *, edits=None):
 
 
 def verify_join(read: Callable[[str], bytes], *, result_sha256: str,
-                generation_plan_sha256: str | None = None) -> dict:
+                generation_plan_sha256: str | None = None, lesson_review_sha256: str | None = None) -> dict:
     """Verify the simple planner join through a caller-confined run reader.
 
     For generated joins the additional pin selects the original parent run,
@@ -475,6 +549,7 @@ def verify_join(read: Callable[[str], bytes], *, result_sha256: str,
     if not _matches(_SHA256, result_sha256):
         raise ValueError("expected a SHA-256 join result pin")
     generated = generation_plan_sha256 is not None
+    require(lesson_review_sha256 is None or (generated and _matches(_SHA256, lesson_review_sha256)))
     if generated and not _matches(_SHA256, generation_plan_sha256):
         raise ValueError("expected a SHA-256 generation plan pin")
     join_read = (lambda name: read("join/" + name)) if generated else read
@@ -492,7 +567,9 @@ def verify_join(read: Callable[[str], bytes], *, result_sha256: str,
     checkpoint = sha256(json.dumps(pins, sort_keys=True).encode()).hexdigest()
     if checkpoint != result["checkpoint_sha256"]:
         raise ValueError("join checkpoint digest mismatch")
-    generation, edits = _join_generation(read, plan, generation_plan_sha256) if generated else (None, None)
+    generation = edits = lesson = None
+    if generated:
+        generation, edits, lesson = _join_generation(read, plan, generation_plan_sha256, lesson_review_sha256)
     workers = _join_workers(plan, files, edits=edits)
     patch = _evidence(join_read, "joined.patch", limit=2 * 65536, digest=result["patch_sha256"])
     if patch != files["left.patch"] + files["right.patch"]:
@@ -505,4 +582,6 @@ def verify_join(read: Callable[[str], bytes], *, result_sha256: str,
                    candidate_executed=False, state="review_required", live_dispatch_authorized=False)
     if generated:
         outcome["generation"] = generation
+    if lesson is not None:
+        outcome["lesson"] = lesson
     return outcome

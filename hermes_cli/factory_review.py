@@ -81,7 +81,8 @@ def _observed_test(args, outcome, read):
     for arm in document(read("plan"))["arms"]:
         slot = arm["slot"]
         worker = outcome["workers"][slot]
-        content = _worker_edit(arm, read(f"generation/{slot}/generation.stdout"))
+        content = _worker_edit(arm, read(f"generation/{slot}/generation.stdout"),
+                               reviewed_lesson=outcome.get("lesson"))
         require(digest(content) == worker["content_sha256"] and len(content) <= 65536)
         files[worker["path"]] = content
     require(len(files) == 3)
@@ -116,12 +117,14 @@ def collect(args, root, *, worker_files=None):
             data[name] = _read(Path(name), parent=root)
         return data[name]
 
-    # A first join has no behavioural verdict or lesson. Never infer this
+    # A first join has no behavioural verdict or newly earned lesson. Never infer this
     # format from a missing or failed correction manifest.
     join_pin = getattr(args, "join_sha256", None)
     require((join_pin is None) != (args.manifest_sha256 is None))
     generation_pin = getattr(args, "generation_plan_sha256", None)
     require(generation_pin is None or join_pin is not None)
+    lesson_pin = getattr(args, "lesson_review_sha256", None)
+    require(lesson_pin is None or generation_pin is not None)
     if join_pin is not None:
         require(args.action in {"review", "status", "resume"})
     if join_pin is not None or getattr(args, "generated_review_sha256", None) is not None:
@@ -139,7 +142,8 @@ def collect(args, root, *, worker_files=None):
             for name in files:
                 data["join/" + name] = _read(Path(name), parent=join)
     if join_pin is not None:
-        outcome = verify_join(read, result_sha256=join_pin, generation_plan_sha256=generation_pin)
+        outcome = verify_join(read, result_sha256=join_pin, generation_plan_sha256=generation_pin,
+                              lesson_review_sha256=lesson_pin)
         _bind_inspections(read, outcome["generation"])
         return outcome, lambda: None, read
 
