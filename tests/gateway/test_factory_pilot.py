@@ -56,9 +56,12 @@ class GatewayPilotTests(TestCase):
         event = command()
         event.source.platform = Platform.TELEGRAM
         event.get_command = lambda: "factory_preview"
+        runner._is_user_authorized = Mock(side_effect=RuntimeError("auth unavailable"))
         for draining in (False, True):
             runner._draining = draining
             self.assertTrue(asyncio.run(runner._handle_active_session_busy_message(event, "busy")))
+        runner._is_user_authorized.assert_not_called()
+        runner._is_user_authorized = lambda source: True
         runner._queue_or_replace_pending_event.assert_not_called()
         runner._private_factory_pilot = None
         runner.adapters = {}
@@ -100,6 +103,9 @@ class GatewayPilotTests(TestCase):
         runner._check_slash_access = lambda *args: None
         runner.hooks.emit_collect.return_value = [{"decision": "rewrite", "command_name": "help"}]
         self.assertIsNone(invoke())
+        for malformed in ("invalid", {}, {"decision": " "}, {"decision": "unrecognized"}):
+            runner.hooks.emit_collect.return_value = [malformed]
+            self.assertIsNone(invoke())
         runner.hooks.emit_collect.return_value = []
         from gateway.hooks import HookRegistry
         runner.hooks = HookRegistry()
