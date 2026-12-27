@@ -5171,22 +5171,23 @@ class TelegramAdapter(BasePlatformAdapter):
                 from hermes_cli.profiles import get_active_profile_name
 
                 source = event.source
-                if (getattr(update, "message", None) is not msg or event.raw_message is not msg
-                        or msg.text != event.text or source.chat_type != "dm"
-                        or getattr(self, "_owner_profile", None) is not None
-                        or get_active_profile_name() != "default"
-                        or self._app is None or getattr(context, "application", None) is not self._app
-                        or self._bot is None or self._app.bot is not self._bot
-                        or context.bot is not self._bot or msg.get_bot() is not self._bot
-                        or getattr(source, "profile", None) is not None
-                        or getattr(source, "profile_route_rejected", False)
-                        or getattr(source, "delivered_via_upstream_relay", False)):
-                    return
-                # These fields are transient in this single-profile adapter.
-                source._transport_adapter_ref = weakref.ref(self)
-                source.profile = None
-                source.profile_route_rejected = False
-                source.delivered_via_upstream_relay = False
+                # A separate, explicitly provisioned pilot has its own
+                # admission rules. Missing proof only disables the extension.
+                if (type(self) is TelegramAdapter and getattr(update, "message", None) is msg
+                        and event.raw_message is msg and msg.text == event.text and source.chat_type == "dm"
+                        and getattr(self, "_owner_profile", None) is None
+                        and get_active_profile_name() == "default"
+                        and self._app is not None and getattr(context, "application", None) is self._app
+                        and self._bot is not None and self._app.bot is self._bot
+                        and getattr(context, "bot", None) is self._bot and msg.get_bot() is self._bot
+                        and getattr(source, "profile", None) is None
+                        and not getattr(source, "profile_route_rejected", False)
+                        and not getattr(source, "delivered_via_upstream_relay", False)):
+                    # These fields are transient in this single-profile adapter.
+                    source._transport_adapter_ref = weakref.ref(self)
+                    source.profile = None
+                    source.profile_route_rejected = False
+                    source.delivered_via_upstream_relay = False
         await self.handle_message(event)
 
     async def _handle_location_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

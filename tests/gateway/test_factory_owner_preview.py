@@ -102,6 +102,17 @@ async def test_operator_plugin_dispatches_native_owner_commands(monkeypatch, tmp
 
     with monkeypatch.context() as direct:
         direct.setattr(adapter, "handle_message", runner._handle_message)
+        # A non-default profile cannot use the ordinary extension, but the
+        # separately provisioned pilot must still reach its own access checks.
+        with monkeypatch.context() as custom:
+            custom.setattr("hermes_cli.profiles.get_active_profile_name", lambda: "custom")
+            await adapter._handle_command(update("result", 5), context)
+            pilot = NS(owner_id=42, result=(b"fixed", url), submit_approved_brief=AsyncMock(return_value=None))
+            custom.setattr(runner, "_private_factory_pilot", pilot, raising=False)
+            await adapter._handle_command(update("result", 6), context)
+            pilot.submit_approved_brief.assert_awaited_once_with(b"fixed")
+            bot.send_message.assert_not_awaited()
+        command_hook.reset_mock()
         result = update("result", 7)
         await adapter._handle_command(result, context)
         assert _protected_reply(bot.send_message) == f"Private preview. {url}"
