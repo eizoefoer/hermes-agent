@@ -1736,3 +1736,40 @@ def test_status_refuses_missing_or_mismatched_retained_evidence_without_writes(s
     with pytest.raises((ValueError, OSError)):
         _run(join, "status", **options)
     assert _snapshot(join.run.parent) == before
+
+
+@pytest.mark.parametrize("contradiction", ["error_row", "failure_footer"])
+def test_status_refuses_contradictory_passing_transcript_without_writes(staged_test_inputs, contradiction):
+    join, options = _retained_suite_evidence(staged_test_inputs, failed=False)
+    evidence, _ = options["test_evidence"]
+    log = evidence / "initial-tests.log"
+    raw = log.read_bytes()
+    extra = (b"test_bad (test_left.Example.test_bad) ... ERROR\n" if contradiction == "error_row"
+             else b"FAILED (failures=1)\n")
+    log.write_bytes(raw.replace(b"\n\n" + b"-" * 70, b"\n\n" + extra + b"-" * 70, 1))
+    manifest = evidence / "verified-inputs.sha256"
+    lines = manifest.read_text().splitlines()
+    manifest.write_text("\n".join(
+        f"{_digest(log.read_bytes())}  initial-tests.log" if line.endswith("  initial-tests.log") else line
+        for line in lines
+    ) + "\n")
+    options["test_evidence"] = (evidence, _digest(manifest.read_bytes()))
+    before = _snapshot(join.run.parent)
+    with pytest.raises((ValueError, OSError)):
+        _run(join, "status", **options)
+    assert _snapshot(join.run.parent) == before
+
+
+@pytest.mark.parametrize("defect", ["missing", "altered"])
+def test_status_refuses_changed_retained_support_file_without_writes(staged_test_inputs, defect):
+    join, options = _retained_suite_evidence(staged_test_inputs, failed=False)
+    evidence, _ = options["test_evidence"]
+    helper = evidence / "app/helper.py"
+    if defect == "missing":
+        helper.unlink()
+    else:
+        helper.write_bytes(b"VALUE = 2\n")
+    before = _snapshot(join.run.parent)
+    with pytest.raises((ValueError, OSError)):
+        _run(join, "status", **options)
+    assert _snapshot(join.run.parent) == before
