@@ -1773,3 +1773,110 @@ def test_status_refuses_changed_retained_support_file_without_writes(staged_test
     with pytest.raises((ValueError, OSError)):
         _run(join, "status", **options)
     assert _snapshot(join.run.parent) == before
+
+
+def _passing_preview_evidence(staged_test_inputs):
+    join, options, _ = staged_test_inputs
+    bundle = _run(join, "stage-tests", **options)["test_bundle"]
+    with tarfile.open(join.state_dir / bundle["filename"], mode="r:") as archive:
+        apps = {member.name: archive.extractfile(member).read() for member in archive.getmembers()}
+    workers = {}
+    for slot in ("left", "right"):
+        inspected = json.loads((join.run / f"generation/{slot}/generation.after.json").read_bytes())[0]
+        generated = json.loads((join.run / f"generation/{slot}/result.json").read_bytes())
+        workers[slot] = dict(container=inspected["Id"], image=inspected["Image"],
+                             output_sha256=generated["output_sha256"], seconds=generated["seconds"],
+                             **{key: inspected["State"][key]
+                                for key in ("StartedAt", "FinishedAt", "ExitCode")})
+    page = b"<html><body>Synthetic preview</body></html>\n"
+    page_pin = _digest(page)
+    renderer = b"# synthetic renderer, never executed\n"
+    patch = (join.run / "join/joined.patch").read_bytes()
+    files = {
+        "joined.json": (join.run / "join/result.json").read_bytes(),
+        "join/joined.patch": patch,
+        **{f"app/{name}": data for name, data in apps.items()},
+        "workers.json": _json({"jobs": workers}),
+        "tests.log": (b"test_left (test_left.Example.test_left) ... ok\n"
+                      b"test_right (test_right.Example.test_right) ... ok\n\n"
+                      b"----------------------------------------------------------------------\n"
+                      b"Ran 2 tests in 0.001s\n\nOK\n"),
+        "tests.exit": b"0\n", "render.exit": b"0\n", "browser2.exit": b"0\n",
+        "browser2.log": b"Synthetic owner received 200. Exact response SHA-256 " + page_pin.encode() + b"\n",
+        "index.html": page,
+        "source-review.json": _json(dict(
+            verdict="advisory_static_source_pass", live_dispatch_authorized=False,
+            approval_authority=False, patch_sha256=_digest(patch),
+            app_sha256={name: _digest(data) for name, data in apps.items()},
+            renderer={"path": "inputs/render.py", "sha256": _digest(renderer)},
+        )),
+    }
+    evidence = join.run.parent / "preview-evidence"
+    entries = {f"export/{name}": data for name, data in files.items()}
+    entries["inputs/render.py"] = renderer
+    manifest = "".join(f"{_digest(data)}  {name}\n" for name, data in sorted(entries.items())).encode()
+    for name, data in {**entries, "export/verified-inputs.sha256": manifest}.items():
+        path = evidence / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return join, dict(options, test_bundle_sha256=bundle["sha256"],
+                      first_pass_evidence=(evidence / "export", _digest(manifest)), page_sha256=page_pin), page
+
+
+def test_preview_stages_reviewed_passing_original_and_repeats_unchanged(staged_test_inputs):
+    join, options, page = _passing_preview_evidence(staged_test_inputs)
+    result = _run(join, "preview", **options)
+    brief = json.loads((join.run / "join/result.json").read_bytes())["brief_sha256"]
+    preview = result["preview"]
+    assert preview == dict(filename=brief + ".html", brief_sha256=brief,
+                           sha256=_digest(page), published=False)
+    assert result["state"] == "review_required"
+    assert (join.state_dir / preview["filename"]).read_bytes() == page
+    before = _snapshot(join.run.parent)
+    assert _run(join, "preview", **options) == result
+    assert _snapshot(join.run.parent) == before
+
+
+@pytest.mark.parametrize("defect", ["bundle_pin", "manifest_pin", "changed_page", "failed_tests",
+                                    "changed_app", "wrong_renderer", "browser_capture"])
+def test_preview_rejects_invalid_first_pass_before_writes(staged_test_inputs, defect):
+    join, options, _ = _passing_preview_evidence(staged_test_inputs)
+    evidence, pin = options["first_pass_evidence"]
+    if defect == "bundle_pin":
+        options["test_bundle_sha256"] = "0" * 64
+    elif defect == "manifest_pin":
+        options["first_pass_evidence"] = (evidence, "0" * 64)
+    else:
+        name, data = {
+            "changed_page": ("export/index.html", b"changed"),
+            "failed_tests": ("export/tests.exit", b"1\n"),
+            "changed_app": ("export/app/helper.py", b"VALUE = 2\n"),
+            "wrong_renderer": ("inputs/render.py", b"# changed\n"),
+            "browser_capture": ("export/browser2.log", b"no captured response\n"),
+        }[defect]
+        (evidence.parent / name).write_bytes(data)
+        # Re-pin the altered export so these cases exercise semantic checks.
+        manifest = evidence / "verified-inputs.sha256"
+        lines = manifest.read_text().splitlines()
+        manifest.write_text("\n".join(
+            f"{_digest(data)}  {name}" if line.endswith("  " + name) else line for line in lines
+        ) + "\n")
+        options["first_pass_evidence"] = (evidence, _digest(manifest.read_bytes()))
+    before = _snapshot(join.run.parent)
+    with pytest.raises((ValueError, OSError)):
+        _run(join, "preview", **options)
+    assert _snapshot(join.run.parent) == before
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_first_preview_never_writes_into_evidence(staged_test_inputs, nested):
+    import shutil
+
+    join, options, _ = _passing_preview_evidence(staged_test_inputs)
+    source, _ = options["first_pass_evidence"]
+    target = source / "state" if nested else source
+    shutil.copytree(join.state_dir, target, dirs_exist_ok=True)
+    before = _snapshot(join.run.parent)
+    with pytest.raises(ValueError):
+        _run(join, "preview", state_dir=target, **options)
+    assert _snapshot(join.run.parent) == before
