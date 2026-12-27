@@ -7606,7 +7606,10 @@ class GatewayRunner:
 
             owner_handler = get_factory_owner_handler()
             if owner_handler is not None:
-                if is_internal or event.text not in ("/factory_preview result", "/factory_preview build"):
+                from gateway.factory_pilot import is_preview_feedback
+
+                if is_internal or (event.text not in ("/factory_preview result", "/factory_preview build")
+                                   and not is_preview_feedback(event.text)):
                     return None
                 owner_text = event.text
                 transport = getattr(source, "_transport_adapter_ref", None)

@@ -5161,7 +5161,9 @@ class TelegramAdapter(BasePlatformAdapter):
         event = self._build_message_event(msg, MessageType.COMMAND, update_id=update.update_id)
         event.text = self._clean_bot_trigger_text(event.text)
         event = self._apply_telegram_group_observe_attribution(event)
-        if event.text in ("/factory_preview result", "/factory_preview build"):
+        from gateway.factory_pilot import is_preview_feedback
+
+        if event.text in ("/factory_preview result", "/factory_preview build") or is_preview_feedback(event.text):
             from hermes_cli.plugins import get_factory_owner_handler
 
             if get_factory_owner_handler() is not None:
