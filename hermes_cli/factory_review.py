@@ -459,7 +459,110 @@ def _follow_up(state, checked, brief, feedback, instructions):
                 state="review_required", live_dispatch_authorized=False)
 
 
+def _match_inputs(read, outcome, observation):
+    """Compare the actual pinned inputs, excluding only per-run identity and one reviewed lesson."""
+    plan = document(read("plan"))
+    brief = read("generation/brief.json")
+    require(plan["budget"] == {"generation": 2})
+    lesson = outcome.get("lesson")
+    if lesson is None:
+        # Unguided status normally needs no brief export. For a control, require
+        # the original instructions with no extra guidance, repair or reference.
+        assignments = [dict(slot=a["slot"], paths=[a["path"]], instruction=a["instruction"]) for a in plan["arms"]]
+        require(document(brief) == dict(task_id=outcome["task_id"], arms=assignments, output_format="function-v1"))
+    assembly = document(read("join/plan.json"))
+    selection = document(read("join/result.json"))["review_plan"]
+    if "context_files_sha256" not in assembly:
+        # Earlier joins pinned the complete file map through the source preview.
+        raw = read("preview")
+        require(digest(raw) == assembly["preview_sha256"])
+        preview = document(raw)
+        require(all(preview[key] == assembly[key] for key in (
+            "assignments", "task_id", "base", "brief_sha256", "context_path", "context_sha256",
+        )) and preview["review_plan"] == selection)
+        files = preview["file_sha256"]
+        context = digest(json.dumps(files, sort_keys=True).encode())
+        require(preview["context_files_sha256"] == context)
+        for arm in plan["arms"]:
+            require(files[arm["path"]] == arm["source_sha256"])
+        for row in observation.get("tests", [observation]):
+            require(files[row["path"]] == row["test_sha256"])
+        assembly["context_files_sha256"] = context
+    containers, runtime = set(), []
+    for arm in plan["arms"]:
+        require(arm.pop("brief_sha256") == digest(brief))
+        arm.pop("preview_sha256")
+        slot = arm["slot"]
+        if lesson and slot == lesson["slot"]:
+            # _join_lesson has already checked the exact four fields and their source.
+            for field in ("reference", "reference_sha256", "lesson_review_sha256", "lesson_proposal_sha256"):
+                arm.pop(field)
+        for phase in ("inspect", "after"):
+            inspection, = document(read(f"generation/{slot}/generation.{phase}.json"))
+            containers.add(inspection["Id"])
+            config = inspection["Config"]
+            # verify_local_execution already bound Cmd to the exact prompt.
+            # Only the daemon-assigned hostname varies with container identity.
+            require(config.pop("Hostname") == inspection["Id"][:12])
+            config.pop("Cmd")
+            runtime.append((config, inspection["HostConfig"]))
+    for field in ("run", "root", "generation_batch_sha256", "brief_sha256", "preview_sha256"):
+        assembly.pop(field)
+    return digest(_encode([plan, assembly, selection, runtime])), containers
+
+
+def _lesson_delta(control, guided):
+    """Recommend human review only for a clean improvement in observed suite exits."""
+    slot = guided["outcome"]["lesson"]["slot"]
+    sibling = "right" if slot == "left" else "left"
+    before, after = control["local_execution"], guided["local_execution"]
+    require(before[sibling] == after[sibling] and before[slot]["prompt_sha256"] != after[slot]["prompt_sha256"])
+    old, new = control["observed_test"], guided["observed_test"]
+    fixed, regressed, remaining = [], [], []
+    for a, b in zip(old.get("tests", [old]), new.get("tests", [new]), strict=True):
+        require(a["path"] == b["path"] and a["test_sha256"] == b["test_sha256"])
+        if b["exit"]:
+            (remaining if a["exit"] else regressed).append(a["path"])
+        elif a["exit"]:
+            fixed.append(a["path"])
+    changed = (before[slot]["output_sha256"] != after[slot]["output_sha256"]
+               and old["archive_sha256"] != new["archive_sha256"])
+    recommend = changed and fixed and not regressed and not remaining
+    return dict(control_receipt_sha256=control["receipt_sha256"], control_join_sha256=control["join_sha256"],
+                control_plan_sha256=control["outcome"]["generation"]["plan_sha256"],
+                control_execution_sha256=old["execution_sha256"], fixed=fixed, regressed=regressed,
+                still_failing=remaining, changed=changed, origin="operator_supplied", ci_verified=False,
+                recommendation="consider_for_review" if recommend else "withhold")
+
+
 def run(args, *, now, expected_generation=None, admission=None):
+    control = getattr(args, "compare_control", None)
+    claim = getattr(args, "control_build_claim", None)
+    if control is None:
+        require(claim is None)
+        return _run_one(args, now=now, expected_generation=expected_generation, admission=admission)
+
+    # Verify each receipt under its own lock. Compare the same immutable byte
+    # snapshots we verified, never a status blob or a reopened run directory.
+    from argparse import Namespace
+
+    require(args.action == "status" and admission is expected_generation is None)
+    require(args.lesson_review_sha256 and args.local_image_sha256 and args.generation_plan_sha256 and args.execution)
+    root, state, joined, plan, receipt, capture, pin = control
+    baseline = Namespace(**dict(vars(args), run=Path(root), state_dir=Path(state), join_sha256=joined,
+                                generation_plan_sha256=plan, expect_sha256=receipt, execution=Path(capture),
+                                execution_sha256=pin, lesson_review_sha256=None, compare_control=None,
+                                worker_plan=None, build_claim=None, build_claim_sha256=None))
+    if claim is not None:
+        worker_plan, claim_path, baseline.build_claim_sha256 = claim
+        baseline.worker_plan, baseline.build_claim = Path(worker_plan), Path(claim_path)
+    plain, (original, workers) = _run_one(baseline, now=now, match=True)
+    guided, (current, others) = _run_one(args, now=now, match=True)
+    require(original == current and len(workers | others) == 4)
+    return dict(guided, lesson_comparison=_lesson_delta(plain, guided))
+
+
+def _run_one(args, *, now, expected_generation=None, admission=None, match=False):
     """Recheck inputs on every read and serialize same-state operator handoff."""
     get_effective_uid = getattr(os, "geteuid", None)
     if get_effective_uid is None or os.name != "posix":
@@ -561,8 +664,9 @@ def run(args, *, now, expected_generation=None, admission=None):
         else:
             order = (comparison["lesson"]["order"] if result["phase"] == "prioritized"
                      else comparison["baseline_order"])
-        return dict(result, receipt_sha256=digest(encoded), order=order, **lineage,
-                    quota_scope="historical observation only" if result["budget"] else "offline only")
+        status = dict(result, receipt_sha256=digest(encoded), order=order, **lineage,
+                      quota_scope="historical observation only" if result["budget"] else "offline only")
+        return (status, _match_inputs(read, outcome, lineage["observed_test"])) if match else status
 
 
 def command(args):

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import socket
+import sys
 import tarfile
 
 import pytest
@@ -903,6 +904,76 @@ def test_lesson_review_pin_is_refused_for_a_commit_join(join):
     with pytest.raises(ValueError):
         _run(join, lesson_review_sha256="1" * 64)
     assert not list(join.state_dir.iterdir())
+
+
+def test_compare_control_refuses_a_guided_join_as_its_own_control(join, monkeypatch, capsys):
+    from hermes_cli import config
+    from hermes_cli.main import main
+    from tests.cli.test_factory_review import _local_inspections
+
+    files = _generation_files(with_initial=False)
+    lesson = _reviewed_lesson_files(files)
+    _local_inspections(files, "")
+    join = _generated_join(join, files=files, selected_tests=["test_left.py"])
+    lesson_pin = lesson["lesson_review_sha256"]
+    reviewed = _run(join, lesson_review_sha256=lesson_pin)
+    capture, _ = _captured_test(join)
+    monkeypatch.setattr(config, "get_container_exec_info", lambda: None)
+    flags = [
+        "hermes", "factory", "status", "--run", str(join.run), "--state-dir", str(join.state_dir),
+        "--join-sha256", join.join_sha256, "--generation-plan-sha256", join.generation_plan_sha256,
+        "--expect-sha256", reviewed["receipt_sha256"], "--lesson-review-sha256", lesson_pin,
+        "--local-image-sha256", _IMAGE.removeprefix("sha256:"),
+        "--execution", str(capture["execution"]), "--execution-sha256", capture["execution_sha256"],
+        "--selected-test-file", str(capture["selected_test_file"]),
+        "--selected-test-sha256", capture["selected_test_sha256"],
+    ]
+    before = _snapshot(join.run.parent)
+    monkeypatch.setattr(sys, "argv", flags)
+    main()
+    assert json.loads(capsys.readouterr().out)["observed_test"]["verdict"] == "pass"
+
+    monkeypatch.setattr(sys, "argv", flags + [
+        "--compare-control", str(join.run), str(join.state_dir), join.join_sha256,
+        join.generation_plan_sha256, reviewed["receipt_sha256"],
+        str(capture["execution"]), capture["execution_sha256"],
+    ])
+    with pytest.raises(SystemExit, match="Factory review refused"):
+        main()
+    assert capsys.readouterr().out == ""
+    assert _snapshot(join.run.parent) == before
+
+
+@pytest.mark.parametrize(("before", "after", "changed", "fixed", "regressed", "still_failing", "eligible"), [
+    ((3, 0), (0, 0), True, ["test_left.py"], [], [], True),
+    ((0, 0), (0, 0), True, [], [], [], False),
+    ((3, 0), (0, 0), False, ["test_left.py"], [], [], False),
+    ((3, 0), (0, 3), True, ["test_left.py"], ["test_right.py"], [], False),
+    ((3, 3), (0, 3), True, ["test_left.py"], [], ["test_right.py"], False),
+])
+def test_lesson_delta_requires_a_clean_gain(before, after, changed, fixed, regressed, still_failing, eligible):
+    paths = ["test_left.py", "test_right.py"]
+
+    def verified(guided, exits):
+        pin = "a" * 64 if guided else "b" * 64
+        return dict(
+            receipt_sha256=pin, join_sha256=pin,
+            outcome=dict(generation=dict(plan_sha256=pin), **({"lesson": {"slot": "left"}} if guided else {})),
+            local_execution=dict(left=dict(output_sha256=pin if changed else "c" * 64, prompt_sha256=pin),
+                                 right=dict(output_sha256="d" * 64, prompt_sha256="e" * 64)),
+            observed_test=dict(archive_sha256=pin if changed else "f" * 64, execution_sha256=pin,
+                               tests=[dict(path=path, test_sha256="0" * 64, exit=exit_code,
+                                           verdict="fail" if exit_code else "pass")
+                                      for path, exit_code in zip(paths, exits, strict=True)]),
+        )
+
+    comparison = factory_review._lesson_delta(verified(False, before), verified(True, after))
+    assert comparison["fixed"] == fixed
+    assert comparison["regressed"] == regressed
+    assert comparison["still_failing"] == still_failing
+    assert comparison["recommendation"] == ("consider_for_review" if eligible else "withhold")
+    assert comparison["origin"] == "operator_supplied"
+    assert comparison["ci_verified"] is False
 
 
 def _captured_archive_pin(join, tests):
