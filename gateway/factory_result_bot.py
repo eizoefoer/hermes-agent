@@ -8,7 +8,7 @@ import re
 import socket
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from .factory_pilot import PracticeAlreadyReserved, ReviewChannel, admits_private_build
 
@@ -168,7 +168,8 @@ async def run_approved_build(
         if not await _admit(bot, owner_id, expected_username, timeout, result=False):
             return False
 
-        await _reserve_build(channel, plan_sha256)
+        if await _reserve_build(channel, plan_sha256) != "accepted":
+            raise RuntimeError("Build reservation unconfirmed. Do not retry.")
 
     return await _reply(bot, owner_id, _RESERVED)
 
@@ -176,7 +177,7 @@ async def run_approved_build(
 _RESERVED = "Private build reserved. Review required before publication."
 
 
-async def _reserve_build(channel, plan_sha256):
+async def _reserve_build(channel, plan_sha256) -> Literal["accepted", "held"]:
     """Spend an already admitted private stream. Never retry ambiguous delivery."""
     channel.setblocking(False)
     loop = asyncio.get_running_loop()
@@ -194,7 +195,10 @@ async def _reserve_build(channel, plan_sha256):
                 response.extend(part)
     except (OSError, TimeoutError):
         raise RuntimeError("Build reservation unconfirmed. Do not retry.") from None
+    if response == expected:
+        return "accepted"
+    if response == b"held " + pin:
+        return "held"
     if response == b"reserved " + pin:
         raise RuntimeError("Build already reserved.")
-    if response != expected:
-        raise RuntimeError("Build reservation unconfirmed. Do not retry.")
+    raise RuntimeError("Build reservation unconfirmed. Do not retry.")

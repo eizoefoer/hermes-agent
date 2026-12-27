@@ -24,6 +24,7 @@ from .factory_pilot import matches_private_result
 from .factory_result_bot import _RESERVED, _admits_message, _reply, _reserve_build
 
 _LOG = logging.getLogger(__name__)
+_CAPACITY_HELD = "Private build held for capacity. No work started."
 
 
 def _private_bytes(path, *, mode=None):
@@ -86,7 +87,7 @@ async def _request_build(sent_at):
         if (pid != operator or peer_uid != uid or not os.path.samestat(node, address.lstat())
                 or _private_bytes(offer, mode=0o400) != raw or time.time() >= expires):
             raise ValueError("Build operator changed.")
-        await _reserve_build(channel, pin)
+        return await _reserve_build(channel, pin)
 
 
 def _direct_bot(source, owner, expected_bot):
@@ -149,9 +150,13 @@ def register(ctx):
                 _LOG.warning("Factory owner delivery disabled during transport debug logging")
                 return
             if action == "build":
-                await _request_build(sent_at)
-                await _reply(bot, owner, _RESERVED)
-                _LOG.info("Factory owner build reservation confirmed")
+                status = await _request_build(sent_at)
+                if status == "held":
+                    await _reply(bot, owner, _CAPACITY_HELD)
+                    _LOG.info("Factory owner build capacity hold confirmed")
+                elif status == "accepted":
+                    await _reply(bot, owner, _RESERVED)
+                    _LOG.info("Factory owner build reservation confirmed")
                 return
             await _reply(bot, owner, "Private preview. " + destination)
         except Exception:

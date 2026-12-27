@@ -274,7 +274,45 @@ def run_connected_preview(state, *, owner_id, reviewer):
         return outcome
 
 
-def _reserve_planned_build(state, brief_pin):
+def _publish_budget_slot(parent, brief_pin, plan_pin, budget, now):
+    """Install a complete reservation or leave the brief key untouched."""
+    import ctypes
+    from contextlib import suppress
+    import errno
+    import secrets
+    from hermes_cli.factory_review import _directory, _encode, _save
+
+    # POSIX rename can replace an empty directory. An empty slot can be a
+    # spent legacy reservation, even when its owner does not take a lock.
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if sys.platform != "linux" or rename is None:
+        raise OSError("budgeted reservations require Linux no-replace rename")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    temporary = ".capacity-" + secrets.token_hex(16)
+    os.mkdir(temporary, mode=0o700, dir_fd=parent)
+    with _directory(Path(temporary), parent=parent) as slot:
+        try:
+            record = _capacity_record(slot, brief_pin, plan_pin, budget, now)
+            _save(slot, Path("capacity.json"), None, _encode(record))
+            if rename(parent, os.fsencode(temporary), parent, brief_pin.encode("ascii"), 1):  # RENAME_NOREPLACE
+                error = ctypes.get_errno()
+                if error == errno.EEXIST:
+                    return False
+                raise OSError(error, os.strerror(error))
+            return True
+        finally:
+            # A raised exception after a successful rename must not unlink a
+            # published receipt via the still-open directory descriptor.
+            with suppress(FileNotFoundError):
+                staging = os.stat(temporary, dir_fd=parent, follow_symlinks=False)
+                if os.path.samestat(staging, os.fstat(slot)):
+                    with suppress(FileNotFoundError):
+                        os.unlink("capacity.json", dir_fd=slot)
+                    os.rmdir(temporary, dir_fd=parent)
+
+
+def _reserve_planned_build(state, brief_pin, *, plan_pin, budget, now):
     state = Path(state)
     if not state.is_absolute() or state.resolve(strict=True) != state:
         raise ValueError("private delivery root required")
@@ -283,11 +321,14 @@ def _reserve_planned_build(state, brief_pin):
         info = os.fstat(fd)
         if not hasattr(os, "geteuid") or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError("private delivery root required")
-        try:
-            os.mkdir(brief_pin, mode=0o700, dir_fd=fd)
-            accepted = True
-        except FileExistsError:
-            accepted = False
+        if budget is not None:
+            accepted = _publish_budget_slot(fd, brief_pin, plan_pin, budget, now)
+        else:
+            try:
+                os.mkdir(brief_pin, mode=0o700, dir_fd=fd)
+                accepted = True
+            except FileExistsError:
+                accepted = False
         # A concurrent request may have just created an existing slot.
         os.fsync(fd)
         return accepted
@@ -345,13 +386,54 @@ def _receive_planned_build(peer, pin, *, admission_left=None):
         raise ValueError("invalid build request")
 
 
-def _commit_planned_build(peer, state, brief, brief_pin, pin, build):
+def _budget_now():
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc)
+
+
+def _build_budget(raw, pin, now):
+    """Only a valid, attributable hold may be saved for later recovery."""
+    from hermes_cli.factory_budget import assess_budget
+
+    if raw is None and pin is None:
+        return None
+    if type(raw) is not bytes or len(raw) > 65536:
+        raise ValueError("expected a bounded quota receipt")
+    decision = assess_budget(raw, expected_sha256=pin, now=now, require_account=True)
+    if decision["decision"] == "hold" and decision["reason"] not in {
+        "quota_exhausted", "quota_reserve", "explicit_limit",
+    }:
+        raise ValueError("invalid or stale build quota evidence")
+    return dict(decision, receipt_sha256=pin)
+
+
+def _capacity_record(slot, brief_pin, plan_pin, budget, now):
+    # A copied hold must not create a second place to claim the same work.
+    location = os.fstat(slot)
+    return dict(
+        reservation=[location.st_dev, location.st_ino],
+        brief_sha256=brief_pin, plan_sha256=plan_pin, budget=budget,
+        phase="waiting_for_capacity" if budget["decision"] == "hold" else "claimed",
+        assessed_at=now.isoformat(), state="review_required", live_dispatch_authorized=False,
+    )
+
+
+def _commit_planned_build(peer, state, brief, brief_pin, pin, build, quota, quota_sha256):
     import socket
 
-    accepted = _reserve_planned_build(state, brief_pin)
+    # Reassess at the actual handoff. Evidence may have expired while waiting
+    # for the owner. A duplicate cannot opt out of an existing reservation.
+    now = _budget_now()
+    budget = _build_budget(quota, quota_sha256, now)
+    accepted = _reserve_planned_build(state, brief_pin, plan_pin=pin.decode("ascii"), budget=budget, now=now)
+    status = b"accepted" if accepted else b"reserved"
+    if accepted and budget is not None and budget["decision"] == "hold":
+        accepted = None
+        status = b"held"
     try:
         peer.settimeout(5)
-        peer.sendall((b"accepted " if accepted else b"reserved ") + pin + b"\n")
+        peer.sendall(status + b" " + pin + b"\n")
         peer.shutdown(socket.SHUT_WR)
     finally:
         # The durable reservation commits the request. Losing the reply
@@ -361,14 +443,71 @@ def _commit_planned_build(peer, state, brief, brief_pin, pin, build):
     return accepted
 
 
-def deliver_planned_build(peer, state, *, brief: bytes, plan: bytes, plan_sha256: str, build):
+def resume_planned_build(
+    state, *, brief: bytes, plan: bytes, plan_sha256: str, build, expect_sha256: str,
+    previous_quota: bytes, quota: bytes, quota_sha256: str,
+):
+    """Continue a held offline reservation once. No new Telegram request.
+
+    As at first admission, the trusted operator supplies the approved callback
+    and independently pinned inputs. A receipt never supplies execution authority
+    or an executable target. A lost or failed callback still consumes the claim.
+    """
+    from datetime import datetime
+    from hermes_cli.factory_budget import assess_budget
+    from hermes_cli.factory_comparison import digest, document, require
+    from hermes_cli.factory_review import _directory, _encode, _read, _save
+
+    brief_pin = _validate_planned_build(brief, plan, plan_sha256, build)
+    root = Path(state)
+    require(root.is_absolute() and root.resolve(strict=True) == root)
+    require(type(quota) is bytes and 0 < len(quota) <= 65536)
+    require(type(previous_quota) is bytes and 0 < len(previous_quota) <= 65536)
+    uid = getattr(os, "geteuid", None)
+    require(uid is not None)
+    with _directory(root) as parent, _directory(Path(brief_pin), parent=parent) as slot:
+        for fd in (parent, slot):
+            info = os.fstat(fd)
+            require(info.st_uid == uid() and not info.st_mode & 0o077)
+        # Only an untouched hold can transfer. The exclusive publication below
+        # also covers concurrent resumes that both reached this read.
+        require(os.listdir(slot) == ["capacity.json"])
+        raw = _read(Path("capacity.json"), 65536, parent=slot)
+        require(digest(raw) == expect_sha256)
+        saved = document(raw)
+        require(isinstance(saved, dict) and saved.get("phase") == "waiting_for_capacity")
+        require(isinstance(saved.get("assessed_at"), str))
+        then = datetime.fromisoformat(saved["assessed_at"])
+        original = _build_budget(previous_quota, digest(previous_quota), then)
+        require(raw == _encode(_capacity_record(slot, brief_pin, plan_sha256, original, then)))
+        now = _budget_now()
+        decision = assess_budget(
+            quota, expected_sha256=quota_sha256, now=now, require_account=True,
+            previous=previous_quota, previous_sha256=original["receipt_sha256"],
+        )
+        require(decision["decision"] == "recovered" and then < now)
+        resumed = _capacity_record(slot, brief_pin, plan_sha256, dict(decision, receipt_sha256=quota_sha256), now)
+        resumed["resumed_from"] = expect_sha256
+        _save(slot, Path("resume.json"), None, _encode(resumed))
+    build(brief)
+    return True
+
+
+def deliver_planned_build(
+    peer, state, *, brief: bytes, plan: bytes, plan_sha256: str, build,
+    quota: bytes | None = None, quota_sha256: str | None = None,
+):
     """Admit one offline build on a connected stream from the local supervisor.
 
     The operator must separately authorize and supply the frozen brief, plan,
     pin, and trusted callback. The callback must recheck the actual plan and
     impact with the planner before dispatching. The reply reports reservation
     only. This function closes the stream. The supervisor owns the callback's
-    execution limits.
+    execution limits. For quota-bound work supply both an independently
+    pinned Plus receipt and its SHA-256. The unmetered offline path needs
+    neither. Budgeted reservations require Linux no-replace rename.
+    Returns True for a build, False for a duplicate, or None for a
+    durable hold. Only resume_planned_build can spend that hold.
     """
     import socket
 
@@ -380,18 +519,19 @@ def deliver_planned_build(peer, state, *, brief: bytes, plan: bytes, plan_sha256
         brief_pin = _validate_planned_build(brief, plan, plan_sha256, build)
         pin = plan_sha256.encode("ascii")
         _receive_planned_build(peer, pin)
-        return _commit_planned_build(peer, state, brief, brief_pin, pin, build)
+        return _commit_planned_build(peer, state, brief, brief_pin, pin, build, quota, quota_sha256)
 
 
 def serve_planned_build(
     directory, state, *, gateway_pid: int, brief: bytes, plan: bytes, plan_sha256: str,
-    build, timeout: int = 300,
+    build, timeout: int = 300, quota: bytes | None = None, quota_sha256: str | None = None,
 ):
     """Offer one foreground admission to the operator-verified local gateway PID.
 
     The operator supplies the private directory, frozen inputs and trusted
     callback. The Linux directory must support an anonymous file so readiness
     can be published atomically without replacing any existing entry.
+    See deliver_planned_build for budget inputs and return values.
     """
     import socket
     import stat
@@ -408,6 +548,7 @@ def serve_planned_build(
             or not hasattr(os, "O_PATH") or not hasattr(os, "O_TMPFILE")):
         raise OSError("private build admission requires Linux local peer credentials and file handles")
     brief_pin = _validate_planned_build(brief, plan, plan_sha256, build)
+    _build_budget(quota, quota_sha256, _budget_now())
     directory = Path(directory)
     if not directory.is_absolute() or directory.resolve(strict=True) != directory:
         raise ValueError("private offer directory required")
@@ -499,4 +640,4 @@ def serve_planned_build(
             require_current(entry("request.sock"), request_info, 0o600)
             require_current(entry("offer"), marker_info, 0o400)
             withdraw.close()
-            return _commit_planned_build(peer, state, brief, brief_pin, pin, build)
+            return _commit_planned_build(peer, state, brief, brief_pin, pin, build, quota, quota_sha256)
