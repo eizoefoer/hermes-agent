@@ -277,6 +277,7 @@ def run_connected_preview(state, *, owner_id, reviewer):
 def _publish_budget_slot(parent, brief_pin, plan_pin, budget, now):
     """Install a complete reservation or leave the brief key untouched."""
     import ctypes
+    from contextlib import suppress
     import errno
     import secrets
     from hermes_cli.factory_review import _directory, _encode, _save
@@ -291,7 +292,6 @@ def _publish_budget_slot(parent, brief_pin, plan_pin, budget, now):
     temporary = ".capacity-" + secrets.token_hex(16)
     os.mkdir(temporary, mode=0o700, dir_fd=parent)
     with _directory(Path(temporary), parent=parent) as slot:
-        published = False
         try:
             record = _capacity_record(slot, brief_pin, plan_pin, budget, now)
             _save(slot, Path("capacity.json"), None, _encode(record))
@@ -300,15 +300,16 @@ def _publish_budget_slot(parent, brief_pin, plan_pin, budget, now):
                 if error == errno.EEXIST:
                     return False
                 raise OSError(error, os.strerror(error))
-            published = True
             return True
         finally:
-            if not published:
-                try:
-                    os.unlink("capacity.json", dir_fd=slot)
-                except FileNotFoundError:
-                    pass
-                os.rmdir(temporary, dir_fd=parent)
+            # A raised exception after a successful rename must not unlink a
+            # published receipt via the still-open directory descriptor.
+            with suppress(FileNotFoundError):
+                staging = os.stat(temporary, dir_fd=parent, follow_symlinks=False)
+                if os.path.samestat(staging, os.fstat(slot)):
+                    with suppress(FileNotFoundError):
+                        os.unlink("capacity.json", dir_fd=slot)
+                    os.rmdir(temporary, dir_fd=parent)
 
 
 def _reserve_planned_build(state, brief_pin, *, plan_pin, budget, now):

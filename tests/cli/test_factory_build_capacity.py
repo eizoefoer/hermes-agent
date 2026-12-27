@@ -96,6 +96,31 @@ def test_ready_capacity_allows_one_normal_build(build_inputs):
     inputs["build"].assert_called_once_with(inputs["brief"])
 
 
+def test_interruption_after_publish_preserves_held_receipt(build_inputs, monkeypatch):
+    import ctypes
+
+    state, inputs = build_inputs
+    slot = state / sha256(inputs["brief"]).hexdigest()
+    quota, pin = pinned(receipt(account_id=ACCOUNT, five_hour=80))
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+
+    def interrupted(*args):
+        assert rename(*args) == 0
+        raise InterruptedError("after publication")
+
+    library = Mock()
+    library.renameat2.side_effect = interrupted
+    with monkeypatch.context() as patch:
+        patch.setattr(ctypes, "CDLL", Mock(return_value=library))
+        with pytest.raises(InterruptedError, match="after publication"):
+            _deliver(state, **inputs, quota=quota, quota_sha256=pin)
+    saved = json.loads((slot / "capacity.json").read_bytes())
+    assert saved["phase"] == "waiting_for_capacity"
+    assert saved["budget"]["receipt_sha256"] == pin
+    assert _deliver(state, **inputs)[0] is False
+    inputs["build"].assert_not_called()
+
+
 def test_initial_hold_save_failure_leaves_the_reservation_available(build_inputs, monkeypatch):
     state, inputs = build_inputs
     plan_pin = inputs["plan_sha256"].encode("ascii")
