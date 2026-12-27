@@ -156,9 +156,14 @@ def _worker_plan(joined_plan, *, mismatch=None):
     return _json(dict(workers=2, arms=arms, budget={"generation": 2}, **offline)), identity
 
 
-def _build_lineage_inputs(join, *, decision="ready", mismatch=None):
-    joined_plan = json.loads((join.run / "plan.json").read_bytes())
-    plan, identity = _worker_plan(joined_plan, mismatch=mismatch)
+def _build_lineage_inputs(join, *, decision="ready", mismatch=None,
+                          capacity_fields=None, resume_fields=None):
+    if getattr(join, "generation_plan_sha256", None) is not None:
+        plan = (join.run / "plan").read_bytes()
+        identity = json.loads(plan)["arms"][0]
+    else:
+        joined_plan = json.loads((join.run / "plan.json").read_bytes())
+        plan, identity = _worker_plan(joined_plan, mismatch=mismatch)
     worker_plan = join.run.parent / "worker-plan.json"
     worker_plan.write_bytes(plan)
     worker_plan.chmod(0o600)
@@ -182,6 +187,7 @@ def _build_lineage_inputs(join, *, decision="ready", mismatch=None):
     else:
         quota, quota_pin, assessed_at = previous, previous_pin, previous_at
     budget = private_preview._build_budget(quota, quota_pin, assessed_at)
+    budget.update(capacity_fields or {})
     capacity = slot / "capacity.json"
     claim = capacity
     resumed_from = None
@@ -197,7 +203,8 @@ def _build_lineage_inputs(join, *, decision="ready", mismatch=None):
             )
             assert recovered["decision"] == "recovered"
             resume = private_preview._capacity_record(
-                fd, brief_pin, plan_pin, dict(recovered, receipt_sha256=current_pin), NOW,
+                fd, brief_pin, plan_pin,
+                dict(recovered, receipt_sha256=current_pin, **(resume_fields or {})), NOW,
             )
             resumed_from = _digest(capacity.read_bytes())
             claim = slot / "resume.json"
@@ -522,6 +529,66 @@ def _generated_join(join, *, different_worker_output=False, files=None, selected
     (join_path / "result.json").write_bytes(result_bytes)
     return Namespace(**dict(vars(join), run=run, join_sha256=_digest(result_bytes),
                             generation_plan_sha256=_digest(files["plan"])))
+
+
+def _join_binding(join, **overrides):
+    generated = getattr(join, "generation_plan_sha256", None) is not None
+    plan_path = join.run / ("join/plan.json" if generated else "plan.json")
+    plan = json.loads(plan_path.read_bytes())
+    inputs = {key: plan[key] for key in ("units", "expected_tree", "context_sha256")}
+    inputs["local_image_sha256"] = _IMAGE.removeprefix("sha256:") if generated else None
+    inputs.update(overrides)
+    return {"join_inputs_sha256": _digest(factory_review._encode(inputs))}
+
+
+@pytest.mark.parametrize("generated", [False, True], ids=["commit", "generated"])
+def test_join_status_projects_verified_transfer_binding(join, generated):
+    if generated:
+        join = _generated_join(join, files=_generation_files(with_initial=False))
+    reviewed = _run(join)
+    binding = _join_binding(join)
+    args, lineage = _build_lineage_inputs(
+        join, decision="recovered", capacity_fields=binding, resume_fields=binding,
+    )
+    before = _snapshot(join.run.parent)
+    linked = _run(join, "status", expect_sha256=reviewed["receipt_sha256"], **args)
+    assert linked == dict(reviewed, build_lineage=dict(lineage, **binding))
+    assert _snapshot(join.run.parent) == before
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("units", ["1" * 40, "3" * 40]),
+    ("expected_tree", "4" * 40),
+    ("context_sha256", "5" * 64),
+    ("local_image_sha256", "6" * 64),
+], ids=["units", "tree", "context", "generated-image"])
+def test_join_status_rejects_transfer_bound_to_different_inputs(join, field, value):
+    if field == "local_image_sha256":
+        join = _generated_join(join, files=_generation_files(with_initial=False))
+    reviewed = _run(join)
+    binding = _join_binding(join, **{field: value})
+    args, _ = _build_lineage_inputs(
+        join, decision="recovered", capacity_fields=binding, resume_fields=binding,
+    )
+    before = _snapshot(join.run.parent)
+    with pytest.raises(ValueError):
+        _run(join, "status", expect_sha256=reviewed["receipt_sha256"], **args)
+    assert _snapshot(join.run.parent) == before
+
+
+@pytest.mark.parametrize(("held", "recovered"), [
+    (False, True), (True, False), (None, None),
+], ids=["missing-hold-binding", "missing-resume-binding", "null-bindings"])
+def test_join_status_rejects_incomplete_or_null_transfer_binding(join, held, recovered):
+    reviewed = _run(join)
+    fields = {False: {}, True: _join_binding(join), None: {"join_inputs_sha256": None}}
+    args, _ = _build_lineage_inputs(
+        join, decision="recovered", capacity_fields=fields[held], resume_fields=fields[recovered],
+    )
+    before = _snapshot(join.run.parent)
+    with pytest.raises(ValueError):
+        _run(join, "status", expect_sha256=reviewed["receipt_sha256"], **args)
+    assert _snapshot(join.run.parent) == before
 
 
 def test_generated_join_reviews_and_rechecks_both_original_workers(join):
