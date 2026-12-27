@@ -3,6 +3,7 @@ import hashlib
 import os
 import sys
 import tempfile
+from concurrent.futures import CancelledError, Future
 from pathlib import Path
 
 
@@ -294,13 +295,16 @@ def _publish_budget_slot(parent, brief_pin, plan_pin, budget, now):
     with _directory(Path(temporary), parent=parent) as slot:
         try:
             record = _capacity_record(slot, brief_pin, plan_pin, budget, now)
-            _save(slot, Path("capacity.json"), None, _encode(record))
+            encoded = _encode(record)
+            _save(slot, Path("capacity.json"), None, encoded)
             if rename(parent, os.fsencode(temporary), parent, brief_pin.encode("ascii"), 1):  # RENAME_NOREPLACE
                 error = ctypes.get_errno()
                 if error == errno.EEXIST:
-                    return False
+                    return False, None
                 raise OSError(error, os.strerror(error))
-            return True
+            # Anchor continuation to the bytes we just published. Never
+            # derive the expected pin by rereading a mutable state path.
+            return True, hashlib.sha256(encoded).hexdigest()
         finally:
             # A raised exception after a successful rename must not unlink a
             # published receipt via the still-open directory descriptor.
@@ -321,8 +325,9 @@ def _reserve_planned_build(state, brief_pin, *, plan_pin, budget, now):
         info = os.fstat(fd)
         if not hasattr(os, "geteuid") or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError("private delivery root required")
+        receipt_pin = None
         if budget is not None:
-            accepted = _publish_budget_slot(fd, brief_pin, plan_pin, budget, now)
+            accepted, receipt_pin = _publish_budget_slot(fd, brief_pin, plan_pin, budget, now)
         else:
             try:
                 os.mkdir(brief_pin, mode=0o700, dir_fd=fd)
@@ -331,7 +336,7 @@ def _reserve_planned_build(state, brief_pin, *, plan_pin, budget, now):
                 accepted = False
         # A concurrent request may have just created an existing slot.
         os.fsync(fd)
-        return accepted
+        return accepted, receipt_pin
     finally:
         os.close(fd)
 
@@ -426,7 +431,9 @@ def _commit_planned_build(peer, state, brief, brief_pin, pin, build, quota, quot
     # for the owner. A duplicate cannot opt out of an existing reservation.
     now = _budget_now()
     budget = _build_budget(quota, quota_sha256, now)
-    accepted = _reserve_planned_build(state, brief_pin, plan_pin=pin.decode("ascii"), budget=budget, now=now)
+    accepted, receipt_pin = _reserve_planned_build(
+        state, brief_pin, plan_pin=pin.decode("ascii"), budget=budget, now=now,
+    )
     status = b"accepted" if accepted else b"reserved"
     if accepted and budget is not None and budget["decision"] == "hold":
         accepted = None
@@ -440,7 +447,7 @@ def _commit_planned_build(peer, state, brief, brief_pin, pin, build, quota, quot
         # must neither suppress the callback nor permit another attempt.
         if accepted:
             build(brief)
-    return accepted
+    return accepted, receipt_pin
 
 
 def resume_planned_build(
@@ -519,12 +526,14 @@ def deliver_planned_build(
         brief_pin = _validate_planned_build(brief, plan, plan_sha256, build)
         pin = plan_sha256.encode("ascii")
         _receive_planned_build(peer, pin)
-        return _commit_planned_build(peer, state, brief, brief_pin, pin, build, quota, quota_sha256)
+        accepted, _ = _commit_planned_build(peer, state, brief, brief_pin, pin, build, quota, quota_sha256)
+        return accepted
 
 
 def serve_planned_build(
     directory, state, *, gateway_pid: int, brief: bytes, plan: bytes, plan_sha256: str,
     build, timeout: int = 300, quota: bytes | None = None, quota_sha256: str | None = None,
+    recovery: Future[tuple[bytes, str]] | None = None,
 ):
     """Offer one foreground admission to the operator-verified local gateway PID.
 
@@ -532,6 +541,13 @@ def serve_planned_build(
     callback. The Linux directory must support an anonymous file so readiness
     can be published atomically without replacing any existing entry.
     See deliver_planned_build for budget inputs and return values.
+
+    For a budgeted offer the supervisor may supply a one-shot future carrying
+    the next independently pinned (receipt bytes, SHA-256) observation. Only a
+    new hold waits, after closing the gateway connection, within the original
+    deadline. On recovery the same callback runs once. Timeout or cancellation
+    leaves the hold for explicit resume. Invalid evidence raises without a
+    claim. This operation never polls a provider or requests a new sample.
     """
     import socket
     import stat
@@ -539,6 +555,8 @@ def serve_planned_build(
     import time
     from contextlib import ExitStack
 
+    if recovery is not None and (quota is None or not isinstance(recovery, Future)):
+        raise ValueError("recovery requires a budgeted offer and a single quota future")
     if type(gateway_pid) is not int or gateway_pid <= 0:
         raise ValueError("expected the verified gateway PID")
     if type(timeout) is not int or not 5 <= timeout <= 900:
@@ -640,4 +658,21 @@ def serve_planned_build(
             require_current(entry("request.sock"), request_info, 0o600)
             require_current(entry("offer"), marker_info, 0o400)
             withdraw.close()
-            return _commit_planned_build(peer, state, brief, brief_pin, pin, build, quota, quota_sha256)
+            accepted, hold_pin = _commit_planned_build(
+                peer, state, brief, brief_pin, pin, build, quota, quota_sha256,
+            )
+
+    if accepted is not None or recovery is None:
+        return accepted
+    try:
+        update = recovery.result(timeout=admission_left())
+        admission_left()
+    except (TimeoutError, CancelledError):
+        return None
+    if not isinstance(update, tuple) or len(update) != 2:
+        raise ValueError("expected one independently pinned quota update")
+    fresh, fresh_pin = update
+    return resume_planned_build(
+        state, brief=brief, plan=plan, plan_sha256=plan_sha256, build=build,
+        expect_sha256=hold_pin, previous_quota=quota, quota=fresh, quota_sha256=fresh_pin,
+    )
