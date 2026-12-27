@@ -77,22 +77,24 @@ def collect(args, root, *, worker_files=None):
     require(generation_pin is None or join_pin is not None)
     if join_pin is not None:
         require(args.action in {"review", "status", "resume"})
+    if join_pin is not None or getattr(args, "generated_review_sha256", None) is not None:
         files = {
             "plan.json", "build.started", "build-batch.json", "left.patch", "right.patch",
             "join.started", "joined.patch", "result.json",
         }
-        if generation_pin is None:
+        if join_pin is not None and generation_pin is None:
             require(set(os.listdir(root)) == files)
-            return verify_join(read, result_sha256=join_pin), lambda: None
+            return verify_join(read, result_sha256=join_pin), lambda: None, read
         # A generation export has a separate join directory. Never open
         # producer-reported paths or look for a later corrected application.
         with _directory(Path("join"), parent=root) as join:
             require(set(os.listdir(join)) == files)
             for name in files:
                 data["join/" + name] = _read(Path(name), parent=join)
+    if join_pin is not None:
         outcome = verify_join(read, result_sha256=join_pin, generation_plan_sha256=generation_pin)
         _bind_inspections(read, outcome["generation"])
-        return outcome, lambda: None
+        return outcome, lambda: None, read
 
     checked = checked_inputs(read, args.manifest_sha256)
     batch = document(checked("joined.json"))["generation_batch_sha256"]
@@ -106,7 +108,39 @@ def collect(args, root, *, worker_files=None):
             job[key] == inspection["State"][key] for key in ("StartedAt", "FinishedAt", "ExitCode")
         ) and all(job[key] == worker[key] for key in ("image", "output_sha256", "seconds")))
     _bind_inspections(read, outcome)
-    return outcome, lambda: compare_correction(read, checked, outcome, worker_files=worker_files)
+
+    def compare():
+        return compare_correction(read, checked, outcome, worker_files=worker_files)
+
+    return outcome, compare, read
+
+
+def _generated_review(read, state, pin, result, worker_files):
+    """Connect a correction to an existing first review using one input snapshot."""
+    outcome = result["outcome"]
+    raw = _read(Path(digest(read("join/plan.json")) + ".json"), parent=state)
+    require(digest(raw) == pin)
+    first = document(raw)
+    require(_encode(first) == raw and first["phase"] == first["state"] == "review_required"
+            and first["live_dispatch_authorized"] is False and first["comparison"] is None)
+    # The producer's stdout and its on-disk result differ in whitespace.
+    # Compare all fields (including checkpoint, tree, assignments and suites).
+    require(_encode(document(read("join/result.json"))) == _encode(document(read("joined.json"))))
+    joined = verify_join(read, result_sha256=first["join_sha256"],
+                         generation_plan_sha256=outcome["plan_sha256"])
+    _bind_inspections(read, joined["generation"])
+    require(_encode(joined) == _encode(first["outcome"])
+            and _encode(joined["generation"]) == _encode(outcome))
+    comparison = result["comparison"]
+    require(joined["patch_sha256"] == comparison["original_patch_sha256"])
+    changed = comparison["changed_slot"]
+    for slot, worker in joined["workers"].items():
+        files = worker_files[slot]
+        require(worker["content_sha256"] == files["initial_sha256"]
+                and files["retained"] is (slot != changed))
+    retained, = worker_files.keys() - {changed}
+    return dict(receipt_sha256=pin, join_sha256=first["join_sha256"],
+                changed_slot=changed, retained_slot=retained)
 
 
 def _build_lineage(args, inputs):
@@ -278,10 +312,13 @@ def run(args, *, now):
         info = os.fstat(fd)
         require(info.st_uid == get_effective_uid() and not info.st_mode & 0o077)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        worker_files = {} if getattr(args, "require_worker_files", False) else None
+        generated_pin = getattr(args, "generated_review_sha256", None)
+        if generated_pin is not None:
+            require(args.action == "status" and args.manifest_sha256 is not None)
+        worker_files = {} if generated_pin is not None or getattr(args, "require_worker_files", False) else None
         if worker_files is not None:
             require(args.action in {"review", "status"} and args.manifest_sha256 is not None)
-        outcome, compare = collect(args, inputs, worker_files=worker_files)
+        outcome, compare, read = collect(args, inputs, worker_files=worker_files)
         lineage = _build_lineage(args, inputs)
         image_pin = getattr(args, "local_image_sha256", None)
         if image_pin is not None:
@@ -302,6 +339,8 @@ def run(args, *, now):
             # A budget hold defers comparison. Never save it as a checked pair.
             require(result["comparison"] is not None and worker_files.keys() == {"left", "right"})
             lineage["worker_files"] = worker_files
+        if generated_pin is not None:
+            lineage["generated_review"] = _generated_review(read, fd, generated_pin, result, worker_files)
         if image_pin is not None:
             # Use the inspection hashes pinned by the verified review. Keep
             # these derived observations out of the immutable review bytes.
