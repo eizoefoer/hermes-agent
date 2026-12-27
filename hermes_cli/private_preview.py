@@ -295,6 +295,72 @@ def _reserve_planned_build(state, brief_pin):
         os.close(fd)
 
 
+def _validate_planned_build(brief, plan, plan_sha256, build):
+    from hermes_cli.factory_comparison import digest, document
+    from hermes_cli.factory_outcome import _arms
+
+    if (type(brief) is not bytes or not 0 < len(brief) <= 65536
+            # Two 32 KiB sources can expand to six JSON bytes per source byte.
+            or type(plan) is not bytes or not 0 < len(plan) <= 512 * 1024
+            or not callable(build)
+            or type(plan_sha256) is not str or digest(plan) != plan_sha256):
+        raise ValueError("expected an operator-pinned build")
+    planned = document(plan)
+    arms = _arms(planned)
+    brief_pin = digest(brief)
+    budget = planned.get("budget")
+    if (any(arm["brief_sha256"] != brief_pin for arm in arms.values())
+            or not isinstance(budget, dict) or budget.keys() - {"generation", "output_repair"}
+            or type(budget.get("generation")) is not int or budget["generation"] != 2):
+        raise ValueError("unexpected brief or generation budget")
+    if "output_repair" in budget and (
+            type(budget["output_repair"]) is not int or budget["output_repair"] != 1):
+        raise ValueError("unexpected output repair budget")
+    return brief_pin
+
+
+def _receive_planned_build(peer, pin, *, admission_left=None):
+    import time
+
+    expected = b"build " + pin + b"\n"
+    # A preconnected supervisor may open a 15-minute admission window.
+    # Both transports limit framing to five seconds once bytes arrive.
+    peer.settimeout(910 if admission_left is None else admission_left())
+    request = bytearray(peer.recv(len(expected) + 1))
+    deadline = time.monotonic() + 5
+    while request and len(request) <= len(expected):
+        remaining = deadline - time.monotonic()
+        if admission_left is not None:
+            remaining = min(remaining, admission_left())
+        if remaining <= 0:
+            raise TimeoutError("build admission expired")
+        peer.settimeout(remaining)
+        part = peer.recv(len(expected) + 1 - len(request))
+        if not part:
+            break
+        request.extend(part)
+    if admission_left is not None:
+        admission_left()
+    if request != expected:
+        raise ValueError("invalid build request")
+
+
+def _commit_planned_build(peer, state, brief, brief_pin, pin, build):
+    import socket
+
+    accepted = _reserve_planned_build(state, brief_pin)
+    try:
+        peer.settimeout(5)
+        peer.sendall((b"accepted " if accepted else b"reserved ") + pin + b"\n")
+        peer.shutdown(socket.SHUT_WR)
+    finally:
+        # The durable reservation commits the request. Losing the reply
+        # must neither suppress the callback nor permit another attempt.
+        if accepted:
+            build(brief)
+    return accepted
+
+
 def deliver_planned_build(peer, state, *, brief: bytes, plan: bytes, plan_sha256: str, build):
     """Admit one offline build on a connected stream from the local supervisor.
 
@@ -305,60 +371,132 @@ def deliver_planned_build(peer, state, *, brief: bytes, plan: bytes, plan_sha256
     execution limits.
     """
     import socket
-    import time
-
-    from hermes_cli.factory_comparison import digest, document
-    from hermes_cli.factory_outcome import _arms
 
     if (not isinstance(peer, socket.socket) or peer.family != socket.AF_UNIX
             or peer.type != socket.SOCK_STREAM):
         raise ValueError("connected local stream required")
     with peer:
         peer.getpeername()
-        if (type(brief) is not bytes or not 0 < len(brief) <= 65536
-                # Two 32 KiB sources can expand to six JSON bytes per source byte.
-                or type(plan) is not bytes or not 0 < len(plan) <= 512 * 1024
-                or not callable(build)
-                or type(plan_sha256) is not str or digest(plan) != plan_sha256):
-            raise ValueError("expected an operator-pinned build")
-        planned = document(plan)
-        arms = _arms(planned)
-        brief_pin = digest(brief)
-        budget = planned.get("budget")
-        if (any(arm["brief_sha256"] != brief_pin for arm in arms.values())
-                or not isinstance(budget, dict) or budget.keys() - {"generation", "output_repair"}
-                or type(budget.get("generation")) is not int or budget["generation"] != 2):
-            raise ValueError("unexpected brief or generation budget")
-        if "output_repair" in budget and (
-                type(budget["output_repair"]) is not int or budget["output_repair"] != 1):
-            raise ValueError("unexpected output repair budget")
-
+        brief_pin = _validate_planned_build(brief, plan, plan_sha256, build)
         pin = plan_sha256.encode("ascii")
-        expected = b"build " + pin + b"\n"
-        # Leave room for the operator's 15-minute admission window to open
-        # and expire. Once bytes arrive, the framing deadline stays short.
-        peer.settimeout(910)
-        request = bytearray(peer.recv(len(expected) + 1))
-        deadline = time.monotonic() + 5
-        while request and len(request) <= len(expected):
-            remaining = deadline - time.monotonic()
+        _receive_planned_build(peer, pin)
+        return _commit_planned_build(peer, state, brief, brief_pin, pin, build)
+
+
+def serve_planned_build(
+    directory, state, *, gateway_pid: int, brief: bytes, plan: bytes, plan_sha256: str,
+    build, timeout: int = 300,
+):
+    """Offer one foreground admission to the operator-verified local gateway PID.
+
+    The operator supplies the private directory, frozen inputs and trusted
+    callback. The Linux directory must support an anonymous file so readiness
+    can be published atomically without replacing any existing entry.
+    """
+    import socket
+    import stat
+    import struct
+    import time
+    from contextlib import ExitStack
+
+    if type(gateway_pid) is not int or gateway_pid <= 0:
+        raise ValueError("expected the verified gateway PID")
+    if type(timeout) is not int or not 5 <= timeout <= 900:
+        raise ValueError("expected a build admission lifetime of 5 to 900 seconds")
+    geteuid = getattr(os, "geteuid", None)
+    if (sys.platform != "linux" or geteuid is None or not hasattr(socket, "SO_PEERCRED")
+            or not hasattr(os, "O_PATH") or not hasattr(os, "O_TMPFILE")):
+        raise OSError("private build admission requires Linux local peer credentials and file handles")
+    brief_pin = _validate_planned_build(brief, plan, plan_sha256, build)
+    directory = Path(directory)
+    if not directory.is_absolute() or directory.resolve(strict=True) != directory:
+        raise ValueError("private offer directory required")
+    if len(os.fsencode(directory / "request.sock")) >= 108:
+        raise ValueError("private offer socket path is too long")
+    uid = geteuid()
+
+    with ExitStack() as handles, ExitStack() as withdraw:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        handles.callback(os.close, dir_fd)
+
+        def entry(name):
+            return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+
+        def require_current(current, owned, mode):
+            if (not os.path.samestat(current, owned) or current.st_uid != uid
+                    or stat.S_IMODE(current.st_mode) != mode):
+                raise PermissionError("private offer directory or entry changed")
+
+        def withdraw_entry(name, owned):
+            try:
+                if os.path.samestat(entry(name), owned):
+                    os.unlink(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+
+        directory_info = os.fstat(dir_fd)
+        require_current(directory.lstat(), directory_info, 0o700)
+        try:
+            entry("offer")
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError("private build offer already exists")
+
+        listener = handles.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        # Pin the directory for bind, which has no dir_fd argument.
+        listener.bind(f"/proc/self/fd/{dir_fd}/request.sock")
+        request_info = entry("request.sock")
+        if request_info.st_uid != uid or not stat.S_ISSOCK(request_info.st_mode):
+            raise PermissionError("private build socket changed")
+        withdraw.callback(withdraw_entry, "request.sock", request_info)
+        request_fd = os.open("request.sock", os.O_PATH | os.O_NOFOLLOW, dir_fd=dir_fd)
+        handles.callback(os.close, request_fd)
+        if not os.path.samestat(os.fstat(request_fd), request_info):
+            raise PermissionError("private build socket changed")
+        os.chmod(f"/proc/self/fd/{request_fd}", 0o600)
+        listener.listen(1)
+
+        marker_fd = os.open(".", os.O_WRONLY | os.O_TMPFILE, 0o400, dir_fd=dir_fd)
+        handles.callback(os.close, marker_fd)
+        now = time.time()
+        created = int(now)
+        expires = created + timeout
+        deadline = time.monotonic() + (expires - now)
+
+        def admission_left():
+            remaining = min(deadline - time.monotonic(), expires - time.time())
             if remaining <= 0:
                 raise TimeoutError("build admission expired")
-            peer.settimeout(remaining)
-            part = peer.recv(len(expected) + 1 - len(request))
-            if not part:
-                break
-            request.extend(part)
-        if request != expected:
-            raise ValueError("invalid build request")
-        accepted = _reserve_planned_build(state, brief_pin)
-        try:
-            peer.settimeout(5)
-            peer.sendall((b"accepted " if accepted else b"reserved ") + pin + b"\n")
-            peer.shutdown(socket.SHUT_WR)
-        finally:
-            # The durable reservation commits the request. Losing the reply
-            # must neither suppress the callback nor permit another attempt.
-            if accepted:
-                build(brief)
-    return accepted
+            return remaining
+
+        marker = f"{plan_sha256} {os.getpid()} {gateway_pid} {created} {expires}\n".encode("ascii")
+        if os.write(marker_fd, marker) != len(marker):
+            raise OSError("incomplete private build offer")
+        os.fchmod(marker_fd, 0o400)
+        marker_info = os.fstat(marker_fd)
+        require_current(directory.lstat(), directory_info, 0o700)
+        require_current(entry("request.sock"), request_info, 0o600)
+        if marker_info.st_uid != uid or stat.S_IMODE(marker_info.st_mode) != 0o400:
+            raise PermissionError("private build offer ownership or permissions changed")
+        admission_left()
+        # linkat publishes the completed inode and refuses to replace an offer.
+        os.link(f"/proc/self/fd/{marker_fd}", "offer", dst_dir_fd=dir_fd, follow_symlinks=True)
+        withdraw.callback(withdraw_entry, "offer", marker_info)
+        listener.settimeout(admission_left())
+        peer, _ = listener.accept()
+        with peer:
+            listener.close()
+            credentials = struct.Struct("=iII")
+            pid, peer_uid, _ = credentials.unpack(
+                peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credentials.size)
+            )
+            if pid != gateway_pid or peer_uid != uid:
+                raise PermissionError("unexpected private gateway peer")
+            pin = plan_sha256.encode("ascii")
+            _receive_planned_build(peer, pin, admission_left=admission_left)
+            require_current(directory.lstat(), directory_info, 0o700)
+            require_current(entry("request.sock"), request_info, 0o600)
+            require_current(entry("offer"), marker_info, 0o400)
+            withdraw.close()
+            return _commit_planned_build(peer, state, brief, brief_pin, pin, build)
