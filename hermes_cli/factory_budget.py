@@ -143,6 +143,7 @@ def _result(
 def assess_budget(
     raw: bytes, *, expected_sha256: str, now: datetime,
     previous: bytes | None = None, previous_sha256: str | None = None,
+    require_account: bool = False,
 ) -> dict:
     """Project pinned observations onto a local hold, ready, or recovered decision.
 
@@ -161,6 +162,8 @@ def assess_budget(
     except (ValueError, OverflowError, RecursionError):
         return _result("hold", "receipt_invalid")
 
+    if require_account and current.account_id is None:
+        return _result("hold", "account_identity_missing", current)
     prior = None
     if previous is not None or previous_sha256 is not None:
         if not _matches_pin(previous, previous_sha256):
