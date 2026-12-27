@@ -11430,7 +11430,7 @@ def _add_factory_arguments(factory_parser):
     factory_parser.add_argument("--run", required=True, type=Path, help="Read-only correction, commit join or generated run directory")
     evidence = factory_parser.add_mutually_exclusive_group(required=True)
     evidence.add_argument("--manifest-sha256", help="Independent pin of a correction's verified-inputs.sha256")
-    evidence.add_argument("--join-sha256", help="Independent pin of an offline join's result.json (review/status/resume)")
+    evidence.add_argument("--join-sha256", help="Independent pin of an offline join's result.json, also required for paired review ordering")
     factory_parser.add_argument(
         "--generation-plan-sha256",
         help="For a generated pair, pin RUN/plan and use --join-sha256 for RUN/join/result.json",
@@ -11470,7 +11470,7 @@ def _add_factory_arguments(factory_parser):
     follow.add_argument("--feedback", type=Path, help="Saved Factory feedback named <original brief digest>.json")
     follow.add_argument("--instructions", type=Path, help="Operator JSON with feedback_sha256 and new left and right instructions")
     observed = factory_parser.add_argument_group(
-        "Optional operator observation for status on a generated join",
+        "Operator observation for generated join status and paired review ordering",
         "Pin the execution and every selected test in plan order. This reads files as data and cannot attest who ran them.",
     )
     observed.add_argument("--execution", type=Path, help="Original read-join --capture-test JSON")
@@ -11485,7 +11485,8 @@ def _add_factory_arguments(factory_parser):
         "--compare-control", nargs=7,
         metavar=("RUN", "STATE", "JOIN_SHA256", "PLAN_SHA256", "REVIEW_SHA256", "EXECUTION", "EXECUTION_SHA256"),
         help="Compare this reviewed lesson to a separately pinned unguided join. "
-             "Both use the same local image and selected test pins. Read-only, no promotion.",
+             "Use the same image and suite pins. Status reads only. Prioritize moves fixed tests first, "
+             "rollback restores the original order. Repeat all pins with the current guided receipt. No promotion.",
     )
     observed.add_argument(
         "--control-build-claim", nargs=3, metavar=("WORKER_PLAN", "CLAIM", "SHA256"),
