@@ -1,8 +1,10 @@
 """The extension must not send via a command string or a session snapshot alone."""
 import asyncio
+import json
 import logging
 import os
 import socket
+import stat
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -308,6 +310,216 @@ def _protected_reply(send):
     assert message["protect_content"] is True
     assert message["link_preview_options"].is_disabled is True
     return message["text"]
+
+
+@pytest.fixture
+def owner_feedback_preview(monkeypatch, tmp_path, caplog):
+    if not hasattr(os, "geteuid") or not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("requires POSIX file ownership checks")
+    import telegram
+
+    monkeypatch.setattr(telegram, "LinkPreviewOptions", NS)
+    plugin_dir = tmp_path / "plugins" / "factory-owner-preview"
+    plugin_dir.mkdir(parents=True, mode=0o700)
+    plugin_dir.chmod(0o700)
+    monkeypatch.setattr(plugin, "__file__", str(plugin_dir / "__init__.py"))
+    brief_sha256 = "a" * 64
+    receipt = plugin_dir / "result.json"
+    receipt.write_text(json.dumps({
+        "owner_id": 42, "bot_id": 56, "brief_sha256": brief_sha256, "url": "fixture",
+    }), encoding="utf-8")
+    receipt.chmod(0o600)
+    monkeypatch.setattr(
+        plugin, "matches_private_result",
+        lambda digest, url: (digest, url) == (bytes.fromhex(brief_sha256), "fixture"),
+    )
+    reserve = AsyncMock(side_effect=AssertionError("feedback attempted to request a build"))
+    monkeypatch.setattr(plugin, "_request_build", reserve)
+    bindings, bot, event = _registered_preview("feedback")
+
+    async def send_message(**kwargs):
+        return NS(chat=NS(type="private", id=42), text=kwargs["text"], message_id=99,
+                  has_protected_content=kwargs["protect_content"])
+
+    bot.send_message = AsyncMock(side_effect=send_message)
+
+    def set_message(action, number):
+        event.text = event.raw_message.text = f"/factory_preview {action}"
+        event.message_id = event.source.message_id = str(number)
+        event.raw_message.message_id = number
+
+    def observe():
+        bindings["observe"](event=event)
+
+    async def dispatch(action, source=event.source):
+        assert await bindings["command"](action, source=source, platform="telegram") is None
+
+    with caplog.at_level(logging.INFO, logger=plugin.__name__):
+        yield NS(
+            event=event, set_message=set_message, observe=observe, dispatch=dispatch,
+            send=bot.send_message, path=tmp_path / "factory-feedback" / f"{brief_sha256}.json",
+            brief_sha256=brief_sha256,
+        )
+    reserve.assert_not_called()
+    for call in bot.send_message.await_args_list:
+        assert call.kwargs["chat_id"] == 42
+        assert call.kwargs["protect_content"] is True
+        assert call.kwargs["link_preview_options"].is_disabled is True
+
+
+@pytest.mark.asyncio
+async def test_owner_feedback_help_and_review_only_receipt(owner_feedback_preview, caplog):
+    preview = owner_feedback_preview
+    await preview.dispatch("feedback")
+    preview.send.assert_not_awaited()
+    preview.observe()
+    preview.send.assert_not_awaited()
+    assert not preview.path.parent.exists()
+    await preview.dispatch("feedback")
+    assert "/factory_preview feedback" in _protected_reply(preview.send)
+    assert not preview.path.parent.exists()
+
+    request = "Add a reset button."
+    action = f"feedback {request}"
+    preview.send.reset_mock()
+    preview.set_message(action, 8)
+    await preview.dispatch(action)
+    preview.observe()
+    preview.send.assert_not_awaited()
+    assert not preview.path.parent.exists()
+    await preview.dispatch(action)
+    reply = _protected_reply(preview.send).casefold()
+    assert "saved" in reply and "review" in reply
+
+    path = preview.path
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    info = path.stat()
+    assert stat.S_IMODE(info.st_mode) == 0o600
+    original = path.read_bytes()
+    record = json.loads(original)
+    assert record["brief_sha256"] == preview.brief_sha256
+    assert record["request"] == request
+    assert record["state"] == "review_required"
+    assert record["live_dispatch_authorized"] is False
+
+    replacement = "Move the reset button."
+    for number, duplicate in enumerate((action, f"feedback {replacement}"), start=9):
+        preview.set_message(duplicate, number)
+        preview.observe()
+        await preview.dispatch(duplicate)
+        assert path.read_bytes() == original
+        current = path.stat()
+        assert (current.st_ino, current.st_mtime_ns) == (info.st_ino, info.st_mtime_ns)
+    assert list(path.parent.iterdir()) == [path]
+    for private in (request, replacement, preview.brief_sha256, str(path)):
+        assert private.casefold() not in caplog.text.casefold()
+        assert all(private.casefold() not in call.kwargs["text"].casefold()
+                   for call in preview.send.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_owner_feedback_witness_only_authorizes_its_message(owner_feedback_preview):
+    preview = owner_feedback_preview
+    action = "feedback Add a reset button."
+    preview.set_message("result", 7)
+    preview.observe()
+    await preview.dispatch(action)
+    preview.send.assert_not_awaited()
+    assert not preview.path.parent.exists()
+
+    preview.set_message(action, 8)
+    preview.observe()
+    await preview.dispatch(action, source=Source(**vars(preview.event.source)))
+    preview.send.assert_not_awaited()
+    assert not preview.path.parent.exists()
+    await preview.dispatch("feedback Move the reset button.")
+    await preview.dispatch(action)
+    preview.observe()
+    await preview.dispatch(action)
+    preview.send.assert_not_awaited()
+    assert not preview.path.parent.exists()
+
+    preview.set_message(action, 9)
+    preview.observe()
+    await preview.dispatch(action)
+    assert preview.path.is_file()
+    _protected_reply(preview.send)
+
+    # Simulate review removing the pending record. The same update must still be spent.
+    preview.path.unlink()
+    preview.observe()
+    await preview.dispatch(action)
+    assert not preview.path.exists()
+    preview.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_sender", ["non-owner", "wrong bot", "forged raw text", "relay"])
+async def test_owner_feedback_requires_direct_owner_transport(owner_feedback_preview, invalid_sender):
+    preview = owner_feedback_preview
+    action = "feedback Add a reset button."
+    preview.set_message(action, 7)
+    event = preview.event
+    if invalid_sender == "non-owner":
+        event.source.user_id = event.source.chat_id = "43"
+        event.raw_message.from_user.id = event.raw_message.chat.id = 43
+    elif invalid_sender == "wrong bot":
+        event.raw_message.get_bot = lambda: NS(id=56)
+    elif invalid_sender == "forged raw text":
+        event.raw_message.text = "/factory_preview feedback Move the reset button."
+    else:
+        event.source.delivered_via_upstream_relay = True
+
+    preview.observe()
+    await preview.dispatch(action)
+    preview.send.assert_not_awaited()
+    assert not preview.path.parent.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", [
+    pytest.param("\nSecond line.", id="multiline"),
+    pytest.param("x" * 4096, id="overlong"),
+])
+async def test_owner_feedback_rejects_invalid_request(owner_feedback_preview, suffix, caplog):
+    preview = owner_feedback_preview
+    request_prefix = "Add a reset button."
+    action = f"feedback {request_prefix}{suffix}"
+    preview.set_message(action, 7)
+    preview.observe()
+    await preview.dispatch(action)
+    assert not preview.path.exists()
+    assert request_prefix.casefold() not in caplog.text.casefold()
+    assert all(request_prefix.casefold() not in call.kwargs["text"].casefold()
+               for call in preview.send.await_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("linked_node", ["directory", "receipt"])
+async def test_owner_feedback_does_not_follow_symlinks(owner_feedback_preview, tmp_path, linked_node):
+    preview = owner_feedback_preview
+    target = tmp_path / "elsewhere"
+    if linked_node == "directory":
+        target.mkdir(mode=0o700)
+        link = preview.path.parent
+        link.symlink_to(target, target_is_directory=True)
+    else:
+        preview.path.parent.mkdir(mode=0o700)
+        link = preview.path
+        link.symlink_to(target)
+
+    action = "feedback Add a reset button."
+    preview.set_message(action, 7)
+    preview.observe()
+    await preview.dispatch(action)
+    assert link.is_symlink()
+    assert link.readlink() == target
+    if linked_node == "directory":
+        assert not list(target.iterdir())
+    else:
+        assert not target.exists()
+    assert all("saved" not in call.kwargs["text"].casefold()
+               for call in preview.send.await_args_list)
 
 
 @pytest.mark.parametrize("offer_state", ["no directory", "no offer", "invalid offer", "symlink"])
