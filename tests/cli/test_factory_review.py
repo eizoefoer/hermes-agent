@@ -6,6 +6,7 @@ import pytest
 
 from hermes_cli import factory_review
 from tests.cli.test_factory_budget import NOW, receipt
+from tests.cli.test_factory_join import _generated_join, _snapshot, join
 from tests.cli.test_factory_outcome import _BATCH, _IMAGE, _INITIAL, _digest, _encode, _fixture
 
 
@@ -61,7 +62,7 @@ def _local_inspections(files, scenario):
             files[path] = _encode([inspected])
 
 
-def _worker_apps(files):
+def _worker_apps(files, *, fence_right=True):
     initial_batch = json.loads(files[_INITIAL])
     batch = json.loads(files[_BATCH])
     sources = {}
@@ -72,7 +73,7 @@ def _worker_apps(files):
         sources[name] = arm["source"].encode()
         output = files[f"{directory}/generation.stdout"]
         apps[name] = sources[name] + b"\n\n" + output
-        if slot == "right":
+        if slot == "right" and fence_right:
             # Preserve the producer's fenced response and runtime suffix in the evidence.
             output = b"```python\n" + output + b"```\n [end of text]\n\n\n"
             files[f"{directory}/generation.stdout"] = output
@@ -91,14 +92,16 @@ def _worker_apps(files):
 def command(tmp_path, request):
     files = _fixture()
     scenario = getattr(request, "param", "")
+    continuity = scenario.startswith("continuity")
+    first_join = _generated_join(request.getfixturevalue("join")) if continuity else None
     if scenario:
         _local_inspections(files, scenario)
     unchanged_suite = b"# synthetic frozen suite\n"
     apps = {"left.py": b"# original left\n", "right.py": b"# original right\n",
             "test_example.py": unchanged_suite}
     context = apps
-    if scenario.startswith("worker_files"):
-        context, apps = _worker_apps(files)
+    if scenario.startswith("worker_files") or continuity:
+        context, apps = _worker_apps(files, fence_right=not continuity)
         context["test_example.py"] = apps["test_example.py"] = unchanged_suite
         for slot in ("left", "right"):
             if scenario == f"worker_files_mismatch_{slot}":
@@ -138,6 +141,13 @@ def command(tmp_path, request):
         patch_sha256=_digest(files["join/joined.patch"]), state="review_required",
         live_dispatch_authorized=False, **offline,
     )
+    if first_join:
+        files.update({f"join/{path.name}": path.read_bytes() for path in (first_join.run / "join").iterdir()})
+        joined = json.loads(files["join/result.json"])
+        joined["review_plan"]["tests"]["selected"] = ["test_example.py"]
+        files["join/result.json"] = json.dumps(joined, separators=(",", ":")).encode()
+        if scenario == "continuity_different_tree":
+            joined["tree"] = "9" * 40
     files["joined.json"] = _encode(joined)
     files["correction/joined.json"] = _encode(dict(
         joined, patch_sha256=_digest(files["correction/join/joined.patch"]),
@@ -162,8 +172,9 @@ def command(tmp_path, request):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
 
-    state_dir = tmp_path / "state"
-    state_dir.mkdir(mode=0o700)
+    state_dir = first_join.state_dir if first_join else tmp_path / "state"
+    if not first_join:
+        state_dir.mkdir(mode=0o700)
     return Namespace(
         action="review", run=run, state_dir=state_dir,
         manifest_sha256=_digest(files["verified-inputs.sha256"]), quota=None,
@@ -402,6 +413,62 @@ def test_strict_worker_files_refuses_capacity_holds(command, tmp_path):
         _run(command, "resume", require_worker_files=True, **resume)
     assert target.read_bytes() == waiting_review
     assert _run(command, "resume", **resume)["phase"] == "review_required"
+
+
+def _generated_options(command):
+    return dict(manifest_sha256=None,
+                join_sha256=_digest((command.run / "join/result.json").read_bytes()),
+                generation_plan_sha256=_digest((command.run / "plan").read_bytes()))
+
+
+@pytest.mark.parametrize("command", ["continuity"], indirect=True)
+def test_generated_review_pin_checks_rolled_back_correction_without_writing(command):
+    generated_options = _generated_options(command)
+    generated = _run(command, **generated_options)
+    correction = _run(command)
+    prioritized = _run(command, "prioritize", expect_sha256=correction["receipt_sha256"])
+    rolled_back = _run(command, "rollback", expect_sha256=prioritized["receipt_sha256"])
+    pin = rolled_back["receipt_sha256"]
+    original = command.run / "joined.json"
+    exported = command.run / "join/result.json"
+    assert original.read_bytes() != exported.read_bytes()
+    assert json.loads(original.read_bytes()) == json.loads(exported.read_bytes())
+    before = _snapshot(command.state_dir)
+
+    with pytest.raises(ValueError):
+        _run(command, "review", generated_review_sha256=generated["receipt_sha256"])
+    with pytest.raises(ValueError):
+        _run(command, "status", expect_sha256=pin, generated_review_sha256="0" * 64)
+    with pytest.raises(ValueError):
+        _run(command, "status", expect_sha256=correction["receipt_sha256"],
+             generated_review_sha256=generated["receipt_sha256"])
+
+    status = _run(command, "status", expect_sha256=pin,
+                  generated_review_sha256=generated["receipt_sha256"])
+    assert status.pop("generated_review") == dict(
+        receipt_sha256=generated["receipt_sha256"], join_sha256=generated_options["join_sha256"],
+        changed_slot="left", retained_slot="right",
+    )
+    strict = _run(command, "status", expect_sha256=pin, require_worker_files=True)
+    assert status.pop("worker_files") == strict["worker_files"]
+    assert status == rolled_back
+    assert status["phase"] == "rolled_back"
+    assert _snapshot(command.state_dir) == before
+
+
+@pytest.mark.parametrize("command", ["continuity_different_tree"], indirect=True)
+def test_generated_review_pin_rejects_different_original_join_without_writing(command):
+    generated_options = _generated_options(command)
+    generated = _run(command, **generated_options)
+    correction = _run(command)
+    pin = correction["receipt_sha256"]
+    assert _run(command, "status", expect_sha256=pin) == correction
+    assert _run(command, "status", expect_sha256=generated["receipt_sha256"], **generated_options) == generated
+    before = _snapshot(command.state_dir)
+
+    with pytest.raises(ValueError):
+        _run(command, "status", expect_sha256=pin, generated_review_sha256=generated["receipt_sha256"])
+    assert _snapshot(command.state_dir) == before
 
 
 def test_refuses_symlinked_ancestor_before_writing(command, tmp_path):

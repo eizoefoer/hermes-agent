@@ -14887,6 +14887,10 @@ Examples:
         "--require-worker-files", action="store_true",
         help="Require both original files to match their worker outputs (function-v1 correction review/status)",
     )
+    factory_parser.add_argument(
+        "--generated-review-sha256",
+        help="Trace a correction to its original generated review in the same private state (status only)",
+    )
     factory_parser.add_argument("--local-image-sha256", help="Match both original CPU workers to an independently verified image digest (hex, correction or generated run status)")
     factory_parser.set_defaults(func=cmd_factory)
 
