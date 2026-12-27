@@ -11478,11 +11478,11 @@ def _add_factory_arguments(factory_parser):
     staging.add_argument("--source-preview", type=Path, help="Original check-context JSON bound to the join")
     staging.add_argument("--test-support", action="append", nargs=2, metavar=("NAME", "FILE"),
                          help="Repeat for each remaining path from the verified source preview and its local copy")
-    staging.add_argument("--test-bundle-sha256", help="Pin the existing stage-tests archive for status or first-pass preview")
+    staging.add_argument("--test-bundle-sha256", help="Pin the staged archive for status, first-pass preview or follow-up")
     staging.add_argument(
         "--first-pass-evidence", nargs=2, metavar=("DIRECTORY", "MANIFEST_SHA256"),
-        help="Preview only. Supply the original passing export and its verified-inputs.sha256 pin, the same "
-             "stage-tests inputs, --test-bundle-sha256 and --page-sha256. Stage privately without publishing.",
+        help="Preview or follow-up. Supply the original passing export and its verified-inputs.sha256 pin, the same "
+             "stage-tests inputs, --test-bundle-sha256 and --page-sha256. Follow-up requires the already staged page.",
     )
     staging.add_argument(
         "--test-evidence", nargs=2, metavar=("DIRECTORY", "MANIFEST_SHA256"),

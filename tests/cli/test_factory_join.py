@@ -1880,3 +1880,67 @@ def test_first_preview_never_writes_into_evidence(staged_test_inputs, nested):
     with pytest.raises(ValueError):
         _run(join, "preview", state_dir=target, **options)
     assert _snapshot(join.run.parent) == before
+
+
+def _first_pass_follow_inputs(staged_test_inputs, tmp_path, *, stage=True):
+    join, options, page = _passing_preview_evidence(staged_test_inputs)
+    if stage:
+        _run(join, "preview", **options)
+    brief = json.loads((join.run / "join/result.json").read_bytes())["brief_sha256"]
+    private = tmp_path / "follow-inputs"
+    private.mkdir(mode=0o700)
+    feedback = private / (brief + ".json")
+    feedback.write_text(json.dumps(dict(brief_sha256=brief, request="Please change the example.",
+                                        state="review_required", live_dispatch_authorized=False),
+                                   sort_keys=True) + "\n")
+    feedback.chmod(0o600)
+    instructions = private / "instructions.json"
+    instructions.write_bytes(_json(dict(feedback_sha256=_digest(feedback.read_bytes()),
+                                         left="Write one function left that returns 2.",
+                                         right="Write one function right that returns 3.")))
+    instructions.chmod(0o600)
+    return join, dict(options, feedback=feedback, instructions=instructions), page
+
+
+def test_first_pass_follow_creates_private_brief_and_repeats(staged_test_inputs, tmp_path):
+    join, options, page = _first_pass_follow_inputs(staged_test_inputs, tmp_path)
+    before = _snapshot(join.state_dir)
+    sources = _snapshot(join.run)
+    feedback_pin = _digest(options["feedback"].read_bytes())
+    instructions = json.loads(options["instructions"].read_bytes())
+    plan = json.loads((join.run / "plan").read_bytes())
+    result = _run(join, "follow-up", **options)
+    follow = result["follow_up"]
+    output = join.state_dir / follow["filename"]
+    assert follow == dict(filename="follow-up-" + options["feedback"].stem + ".json",
+                          sha256=_digest(output.read_bytes()), feedback_sha256=feedback_pin,
+                          state="review_required", live_dispatch_authorized=False)
+    assert output.stat().st_mode & 0o777 == 0o600
+    assert json.loads(output.read_bytes()) == dict(
+        task_id="follow-up-" + feedback_pin, output_format="function-v1",
+        arms=[dict(slot=arm["slot"], paths=[arm["path"]], instruction=instructions[arm["slot"]])
+              for arm in plan["arms"]],
+    )
+    assert result["preview"]["sha256"] == _digest(page)
+    assert result["receipt_sha256"] == options["expect_sha256"]
+    after = _snapshot(join.state_dir)
+    assert after.keys() - before.keys() == {output.relative_to(join.state_dir)}
+    assert all(after[key] == value for key, value in before.items())
+    assert _snapshot(join.run) == sources
+    assert _run(join, "follow-up", **options) == result
+    assert _snapshot(join.state_dir) == after
+
+
+@pytest.mark.parametrize("defect", ["missing_page", "feedback", "instructions", "plan"])
+def test_first_pass_follow_refuses_invalid_inputs_without_writes(staged_test_inputs, tmp_path, defect):
+    join, options, _ = _first_pass_follow_inputs(staged_test_inputs, tmp_path, stage=defect != "missing_page")
+    if defect == "feedback":
+        options["feedback"].write_text("{}\n")
+    elif defect == "instructions":
+        options["instructions"].write_bytes(_json(dict(feedback_sha256="0" * 64, left="a", right="b")))
+    elif defect == "plan":
+        options["generation_plan_sha256"] = "0" * 64
+    before = _snapshot(join.run.parent)
+    with pytest.raises((ValueError, OSError)):
+        _run(join, "follow-up", **options)
+    assert _snapshot(join.run.parent) == before
