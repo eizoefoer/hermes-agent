@@ -5161,6 +5161,33 @@ class TelegramAdapter(BasePlatformAdapter):
         event = self._build_message_event(msg, MessageType.COMMAND, update_id=update.update_id)
         event.text = self._clean_bot_trigger_text(event.text)
         event = self._apply_telegram_group_observe_attribution(event)
+        if event.text in ("/factory_preview result", "/factory_preview build"):
+            from hermes_cli.plugins import get_factory_owner_handler
+
+            if get_factory_owner_handler() is not None:
+                # Only the original PTB callback can attest direct transport.
+                # Never reconstruct it from a session, a relay, or a chat id.
+                import weakref
+                from hermes_cli.profiles import get_active_profile_name
+
+                source = event.source
+                # A separate, explicitly provisioned pilot has its own
+                # admission rules. Missing proof only disables the extension.
+                if (type(self) is TelegramAdapter and getattr(update, "message", None) is msg
+                        and event.raw_message is msg and msg.text == event.text and source.chat_type == "dm"
+                        and getattr(self, "_owner_profile", None) is None
+                        and get_active_profile_name() == "default"
+                        and self._app is not None and getattr(context, "application", None) is self._app
+                        and self._bot is not None and self._app.bot is self._bot
+                        and getattr(context, "bot", None) is self._bot and msg.get_bot() is self._bot
+                        and getattr(source, "profile", None) is None
+                        and not getattr(source, "profile_route_rejected", False)
+                        and not getattr(source, "delivered_via_upstream_relay", False)):
+                    # These fields are transient in this single-profile adapter.
+                    source._transport_adapter_ref = weakref.ref(self)
+                    source.profile = None
+                    source.profile_route_rejected = False
+                    source.delivered_via_upstream_relay = False
         await self.handle_message(event)
 
     async def _handle_location_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

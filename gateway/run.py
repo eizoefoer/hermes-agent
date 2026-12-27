@@ -3337,10 +3337,11 @@ class GatewayRunner:
 
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
         # Never replay a one-shot owner request after a busy turn or restart.
-        if (getattr(self, "_private_factory_pilot", None) is not None
-                and event.source.platform == Platform.TELEGRAM
-                and event.get_command() == "factory_preview"):
-            return True
+        if event.source.platform == Platform.TELEGRAM and event.get_command() == "factory_preview":
+            from hermes_cli.plugins import get_factory_owner_handler
+
+            if getattr(self, "_private_factory_pilot", None) is not None or get_factory_owner_handler() is not None:
+                return True
 
         # --- Authorization gate (#17775) ---
         # The cold path (_handle_message) checks _is_user_authorized before
@@ -7598,6 +7599,21 @@ class GatewayRunner:
         # are system-generated and must skip user authorization.
         is_internal = bool(getattr(event, "internal", False))
 
+        pilot = getattr(self, "_private_factory_pilot", None)
+        owner_handler = None
+        if pilot is None and source.platform == Platform.TELEGRAM and event.get_command() == "factory_preview":
+            from hermes_cli.plugins import get_factory_owner_handler
+
+            owner_handler = get_factory_owner_handler()
+            if owner_handler is not None:
+                if is_internal or event.text not in ("/factory_preview result", "/factory_preview build"):
+                    return None
+                owner_text = event.text
+                transport = getattr(source, "_transport_adapter_ref", None)
+                if (not callable(transport) or transport() is None
+                        or transport() is not self.adapters.get(Platform.TELEGRAM)):
+                    return None
+
         # Fire pre_gateway_dispatch plugin hook for user-originated messages.
         # Plugins receive the MessageEvent and may return a dict influencing flow:
         #   {"action": "skip",    "reason": ...}    -> drop (no reply, plugin handled)
@@ -7615,6 +7631,8 @@ class GatewayRunner:
                     session_store=self.session_store,
                 )
             except Exception as _hook_exc:
+                if owner_handler is not None:
+                    return None
                 logger.warning("pre_gateway_dispatch invocation failed: %s", _hook_exc)
                 _hook_results = []
 
@@ -7631,6 +7649,8 @@ class GatewayRunner:
                     )
                     return None
                 if _action == "rewrite":
+                    if owner_handler is not None:
+                        return None
                     _new_text = _result.get("text")
                     if isinstance(_new_text, str):
                         event = dataclasses.replace(event, text=_new_text)
@@ -7686,15 +7706,20 @@ class GatewayRunner:
                     self.pairing_store._record_rate_limit(platform_name, source.user_id)
             return None
         
-        # Only an explicitly provisioned pilot may consume this command.
-        pilot = getattr(self, "_private_factory_pilot", None)
-        preview = pilot is not None and source.platform == Platform.TELEGRAM and event.get_command() == "factory_preview"
+        # An explicitly provisioned pilot takes precedence. The ordinary owner
+        # extension shares its slash authorization and fail-closed hook path.
+        preview = owner_handler is not None or (
+            pilot is not None and source.platform == Platform.TELEGRAM and event.get_command() == "factory_preview"
+        )
         if preview:
-            from gateway.factory_pilot import PracticeAlreadyReserved, admits_private_build, practice_brief
+            if owner_handler is None:
+                from gateway.factory_pilot import PracticeAlreadyReserved, admits_private_build, practice_brief
 
-            preview_result = getattr(pilot, "result", None)
-            if not admits_private_build(event, owner_id=pilot.owner_id, authorized=not is_internal,
-                                        result=preview_result is not None):
+                preview_result = getattr(pilot, "result", None)
+                if not admits_private_build(event, owner_id=pilot.owner_id, authorized=not is_internal,
+                                            result=preview_result is not None):
+                    return None
+            elif event.source is not source or event.text != owner_text:
                 return None
             key = self._session_key_for_source(source)
             if (self._draining or key in self._running_agents
@@ -8383,9 +8408,18 @@ class GatewayRunner:
         if preview:
             if (self._draining or _quick_key in self._running_agents
                     or getattr(self, "_update_prompt_pending", {}).get(_quick_key)
-                    or self._is_telegram_topic_root_lobby(source)
-                    or not admits_private_build(event, owner_id=pilot.owner_id, authorized=not is_internal,
-                                                result=preview_result is not None)):
+                    or self._is_telegram_topic_root_lobby(source)):
+                return None
+            if owner_handler is not None:
+                # Never fall through to skills or a model, even on a failed send.
+                if (get_factory_owner_handler() is owner_handler and transport() is not None
+                        and transport() is self.adapters.get(Platform.TELEGRAM)
+                        and event.source is source and event.text == owner_text
+                        and getattr(event.raw_message, "text", None) == owner_text):
+                    await owner_handler(event.get_command_args(), source=source, platform=source.platform.value)
+                return None
+            if not admits_private_build(event, owner_id=pilot.owner_id, authorized=not is_internal,
+                                        result=preview_result is not None):
                 return None
             # No Telegram text, credentials, or user data crosses this boundary.
             try:
