@@ -14939,16 +14939,16 @@ Examples:
         subparsers.required = False
         args = parser.parse_args(_processed_argv)
 
-    # Handle --version flag
-    if args.version:
-        cmd_version(args)
-        return
-
     # The offline reader cannot be combined with top-level agent actions.
     if args.command == "factory":
         if sys.argv[1:2] != ["factory"] or getattr(args, "oneshot", None):
             parser.error("use hermes factory without global agent options")
         return cmd_factory(args)
+
+    # Handle --version flag
+    if args.version:
+        cmd_version(args)
+        return
 
     # Discover Python plugins and register shell hooks once, before any
     # command that can fire lifecycle hooks.  Both are idempotent; gated
