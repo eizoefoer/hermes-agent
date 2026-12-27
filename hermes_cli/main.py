@@ -14892,6 +14892,14 @@ Examples:
         help="Trace a correction to its original generated review in the same private state (status only)",
     )
     factory_parser.add_argument("--local-image-sha256", help="Match both original CPU workers to an independently verified image digest (hex, correction or generated run status)")
+    observed = factory_parser.add_argument_group(
+        "Optional operator observation for status on a generated join with one selected test",
+        "Supply all four together. Use independent pins. This reads files as data and cannot attest who ran the test.",
+    )
+    observed.add_argument("--execution", type=Path, help="Original read-join --capture-test JSON")
+    observed.add_argument("--execution-sha256", help="Pin of the original execution receipt")
+    observed.add_argument("--selected-test-file", type=Path, help="Exact selected test from the trusted base")
+    observed.add_argument("--selected-test-sha256", help="Independent digest of that test")
     factory_parser.set_defaults(func=cmd_factory)
 
     # =========================================================================
