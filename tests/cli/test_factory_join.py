@@ -1815,12 +1815,12 @@ def _passing_preview_evidence(staged_test_inputs):
     entries = {f"export/{name}": data for name, data in files.items()}
     entries["inputs/render.py"] = renderer
     manifest = "".join(f"{_digest(data)}  {name}\n" for name, data in sorted(entries.items())).encode()
-    for name, data in {**entries, "verified-inputs.sha256": manifest}.items():
+    for name, data in {**entries, "export/verified-inputs.sha256": manifest}.items():
         path = evidence / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     return join, dict(options, test_bundle_sha256=bundle["sha256"],
-                      first_pass_evidence=(evidence, _digest(manifest)), page_sha256=page_pin), page
+                      first_pass_evidence=(evidence / "export", _digest(manifest)), page_sha256=page_pin), page
 
 
 def test_preview_stages_reviewed_passing_original_and_repeats_unchanged(staged_test_inputs):
@@ -1854,7 +1854,7 @@ def test_preview_rejects_invalid_first_pass_before_writes(staged_test_inputs, de
             "wrong_renderer": ("inputs/render.py", b"# changed\n"),
             "browser_capture": ("export/browser2.log", b"no captured response\n"),
         }[defect]
-        (evidence / name).write_bytes(data)
+        (evidence.parent / name).write_bytes(data)
         # Re-pin the altered export so these cases exercise semantic checks.
         manifest = evidence / "verified-inputs.sha256"
         lines = manifest.read_text().splitlines()
