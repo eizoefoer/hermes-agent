@@ -7,7 +7,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -17,6 +17,132 @@ from gateway import factory_result_bot as result_bot
 
 class Source(NS):
     pass
+
+
+@pytest.mark.asyncio
+async def test_operator_plugin_dispatches_native_owner_commands(monkeypatch, tmp_path):
+    import telegram
+
+    from gateway import pairing
+    from gateway.config import GatewayConfig, Platform, PlatformConfig
+    from gateway.hooks import HookRegistry
+    from gateway.platforms.telegram import TelegramAdapter
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionStore
+    from hermes_cli import plugins
+    from hermes_cli.profiles import get_active_profile_name
+
+    home = tmp_path / ".hermes"
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "42,43")
+    monkeypatch.delenv("HERMES_ENABLE_PROJECT_PLUGINS", raising=False)
+    assert get_active_profile_name() == "default"
+    plugin_dir = home / "plugins" / "factory-owner-preview"
+    plugin_dir.mkdir(parents=True)
+    (home / "config.yaml").write_text("plugins:\n  enabled: [factory-owner-preview]\n", encoding="utf-8")
+    manifest = Path(plugin.__file__).with_suffix(".yaml")
+    (plugin_dir / "plugin.yaml").write_bytes(manifest.read_bytes())
+    (plugin_dir / "__init__.py").write_text(
+        "from gateway.factory_owner_preview import register\n", encoding="utf-8",
+    )
+    url = "https://fixture.invalid/private-receipt"
+    reserve = AsyncMock(return_value="accepted")
+    monkeypatch.setattr(plugin, "_read_result", lambda: (42, 56, url))
+    monkeypatch.setattr(plugin, "_request_build", reserve)
+    monkeypatch.setattr(telegram, "LinkPreviewOptions", NS)
+    manager = plugins.PluginManager()
+    monkeypatch.setattr(plugins, "_plugin_manager", manager)
+    monkeypatch.setattr(plugins, "get_bundled_plugins_dir", lambda: tmp_path / "no-bundled-plugins")
+    monkeypatch.setattr(manager, "_scan_entry_points", lambda: [])
+    manager.discover_and_load()
+    installed = next(item for item in manager.list_plugins() if item["name"] == "factory-owner-preview")
+    assert installed["source"] == "user" and installed["enabled"], installed["error"]
+
+    async def send_message(**kwargs):
+        return NS(chat=NS(type="private", id=42), text=kwargs["text"], message_id=99,
+                  has_protected_content=kwargs["protect_content"])
+
+    platform_config = PlatformConfig(enabled=True)
+    adapter = TelegramAdapter(platform_config)
+    bot = NS(id=56, username="fixture_bot", _LOGGER=NS(isEnabledFor=lambda level: False),
+             send_message=AsyncMock(side_effect=send_message), get_updates=AsyncMock())
+    adapter._bot = bot
+    adapter._app = NS(bot=bot)
+    context = NS(application=adapter._app, bot=bot)
+
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig(
+        platforms={Platform.TELEGRAM: platform_config}, unauthorized_dm_behavior="ignore",
+    )
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    runner.session_store = SessionStore(home / "sessions", runner.config)
+    monkeypatch.setattr(pairing, "PAIRING_DIR", home / "pairing")
+    runner.pairing_store = pairing.PairingStore()
+    runner.hooks = HookRegistry()
+    runner._running_agents = {}
+    runner._running_agents_ts = {}
+    runner._queue_or_replace_pending_event = Mock()
+    runner._handle_message_with_agent = AsyncMock(side_effect=AssertionError("unexpected agent turn"))
+    command_hook = Mock(return_value=None)
+    runner.hooks._handlers["command:factory_preview"] = [command_hook]
+    adapter.set_message_handler(runner._handle_message)
+
+    def update(action, number, *, sender=42, raw_bot=bot):
+        message = NS(
+            text=f"/factory_preview {action}", message_id=number, date=datetime.now(timezone.utc),
+            chat=NS(type="private", id=sender, title=None),
+            from_user=NS(id=sender, full_name="Fixture user", is_bot=False),
+            message_thread_id=None, reply_to_message=None, business_connection_id=None,
+            entities=[NS(type="bot_command", offset=0, length=len("/factory_preview"))],
+            get_bot=lambda: raw_bot,
+        )
+        return NS(message=message, effective_message=message, update_id=number)
+
+    with monkeypatch.context() as direct:
+        direct.setattr(adapter, "handle_message", runner._handle_message)
+        result = update("result", 7)
+        await adapter._handle_command(result, context)
+        assert _protected_reply(bot.send_message) == f"Private preview. {url}"
+        event_type, details = command_hook.call_args.args
+        assert event_type == "command:factory_preview" and details["args"] == "result"
+
+        await adapter._handle_command(result, context)
+        await adapter._handle_command(update("build", 8, sender=43), context)
+        await adapter._handle_command(update("build", 9, raw_bot=NS(id=56)), context)
+        platform_config.extra["allow_admin_from"] = ["43"]
+        command_hook.reset_mock()
+        await adapter._handle_command(update("build", 10), context)
+        command_hook.assert_not_called()
+        platform_config.extra["allow_admin_from"] = ["42"]
+        command_hook.return_value = {"decision": "deny"}
+        await adapter._handle_command(update("build", 11), context)
+        command_hook.assert_called_once()
+        command_hook.return_value = None
+        reserve.assert_not_awaited()
+        assert _protected_reply(bot.send_message) == f"Private preview. {url}"
+
+        build = update("build", 12)
+        await adapter._handle_command(build, context)
+        await adapter._handle_command(build, context)
+        reserve.assert_awaited_once_with(build.message.date.timestamp())
+        assert bot.send_message.await_count == 2
+        assert bot.send_message.await_args.kwargs["text"] == (
+            "Private build reserved. Review required before publication."
+        )
+
+    key = runner._session_key_for_source(adapter.build_source("42", user_id="42"))
+    busy = NS(interrupt=Mock())
+    runner._running_agents[key] = busy
+    guard = adapter._active_sessions[key] = asyncio.Event()
+    await adapter._handle_command(update("build", 13), context)
+    assert not adapter._pending_messages and not guard.is_set()
+    busy.interrupt.assert_not_called()
+    runner._queue_or_replace_pending_event.assert_not_called()
+    runner._handle_message_with_agent.assert_not_awaited()
+    reserve.assert_awaited_once()
+    assert bot.send_message.await_count == 2
+    bot.get_updates.assert_not_called()
 
 
 def _registered_preview(action):
