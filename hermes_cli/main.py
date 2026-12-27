@@ -11481,6 +11481,12 @@ def _add_factory_arguments(factory_parser):
         "--additional-selected-test", action="append", nargs=2, metavar=("FILE", "SHA256"),
         help="After the first selected test, repeat for each remaining file and its independent pin in plan order",
     )
+    observed.add_argument(
+        "--compare-control", nargs=7,
+        metavar=("RUN", "STATE", "JOIN_SHA256", "PLAN_SHA256", "REVIEW_SHA256", "EXECUTION", "EXECUTION_SHA256"),
+        help="Compare this reviewed lesson to a separately pinned unguided join. "
+             "Both use the same local image and selected test pins. Read-only, no promotion.",
+    )
 
 
 def cmd_factory(args):
