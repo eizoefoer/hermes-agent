@@ -510,6 +510,28 @@ def preview_case(command, request):
     return current, options, command.state_dir / (brief_pin + ".html")
 
 
+@pytest.fixture
+def follow_up_case(preview_case, tmp_path):
+    _, options, page = preview_case
+    private = tmp_path / "owner-inputs"
+    private.mkdir(mode=0o700)
+    feedback = private / f"{page.stem}.json"
+    draft = dict(
+        brief_sha256=page.stem, request="Please change the example.",
+        state="review_required", live_dispatch_authorized=False,
+    )
+    feedback.write_text(json.dumps(draft, sort_keys=True) + "\n", encoding="utf-8")
+    feedback.chmod(0o600)
+    instructions = private / "instructions.json"
+    instructions.write_bytes(_encode(dict(
+        feedback_sha256=_digest(feedback.read_bytes()),
+        left="Write one function left that returns 2.",
+        right="Write one function right that returns 3.",
+    )))
+    instructions.chmod(0o600)
+    return {**options, "feedback": feedback, "instructions": instructions}
+
+
 @pytest.mark.parametrize("command", ["continuity"], indirect=True)
 class TestOwnerPreview:
     @pytest.mark.parametrize("rollback", [False, True])
@@ -601,6 +623,134 @@ class TestOwnerPreview:
         with pytest.raises((OSError, ValueError)):
             _run(command, "preview", **options)
         assert page.is_symlink() is symlink
+        assert _snapshot(command.state_dir) == before
+
+    def test_follow_up_creates_only_the_pinned_operator_brief_and_replays(
+        self, command, preview_case, follow_up_case, capsys,
+    ):
+        current, options, page = preview_case
+        _run(command, "preview", **options)
+        state = _snapshot(command.state_dir)
+        inputs = _snapshot(command.run)
+        feedback = follow_up_case["feedback"]
+        operator = follow_up_case["instructions"]
+        owner_inputs = _snapshot(feedback.parent)
+        feedback_sha256 = _digest(feedback.read_bytes())
+        instructions = json.loads(operator.read_bytes())
+        brief = command.state_dir / f"follow-up-{page.stem}.json"
+
+        result = _run(command, "follow-up", **follow_up_case)
+        assert result["receipt_sha256"] == current["receipt_sha256"]
+        assert result["follow_up"] == dict(
+            filename=brief.name, sha256=_digest(brief.read_bytes()), feedback_sha256=feedback_sha256,
+            live_dispatch_authorized=False, state="review_required",
+        )
+        assert stat.S_IMODE(brief.stat().st_mode) == 0o600
+        assert json.loads(brief.read_bytes()) == dict(
+            task_id=f"follow-up-{feedback_sha256}", output_format="function-v1",
+            arms=[
+                dict(slot="left", paths=["left.py"], instruction=instructions["left"]),
+                dict(slot="right", paths=["right.py"], instruction=instructions["right"]),
+            ],
+        )
+        after = _snapshot(command.state_dir)
+        assert after.keys() - state.keys() == {brief.relative_to(command.state_dir)}
+        assert {path: after[path] for path in state} == state
+        assert _snapshot(feedback.parent) == owner_inputs
+        inode = brief.stat().st_ino
+        directory_mtime = command.state_dir.stat().st_mtime_ns
+
+        assert _run(command, "follow-up", **follow_up_case) == result
+        instructions["left"] = "Write one function left that returns 4."
+        operator.write_bytes(_encode(instructions))
+        changed_inputs = _snapshot(feedback.parent)
+        args = Namespace(**dict(vars(command), action="follow-up", **follow_up_case))
+        with pytest.raises(SystemExit):
+            factory_review.command(args)
+        assert capsys.readouterr().out == ""
+        assert _snapshot(feedback.parent) == changed_inputs
+
+        draft = json.loads(feedback.read_bytes())
+        draft["request"] = "Please adjust another example."
+        feedback.write_text(json.dumps(draft, sort_keys=True) + "\n", encoding="utf-8")
+        instructions["feedback_sha256"] = _digest(feedback.read_bytes())
+        operator.write_bytes(_encode(instructions))
+        changed_inputs = _snapshot(feedback.parent)
+        with pytest.raises(SystemExit):
+            factory_review.command(args)
+        assert capsys.readouterr().out == ""
+        assert _snapshot(feedback.parent) == changed_inputs
+        assert brief.stat().st_ino == inode
+        assert command.state_dir.stat().st_mtime_ns == directory_mtime
+        assert _snapshot(command.state_dir) == after
+        assert _snapshot(command.run) == inputs
+
+    def test_follow_up_requires_an_existing_exact_staged_page(self, command, preview_case, follow_up_case):
+        _, options, page = preview_case
+        before = _snapshot(command.state_dir)
+        with pytest.raises((OSError, ValueError)):
+            _run(command, "follow-up", **follow_up_case)
+        assert not page.exists()
+        assert _snapshot(command.state_dir) == before
+
+        _run(command, "preview", **options)
+        page.write_bytes(b"<!doctype html>\n<title>Different staged page</title>\n")
+        before = _snapshot(command.state_dir)
+        with pytest.raises((OSError, ValueError)):
+            _run(command, "follow-up", **follow_up_case)
+        assert _snapshot(command.state_dir) == before
+
+    def test_follow_up_requires_canonical_feedback_and_matching_pins(self, command, preview_case, follow_up_case):
+        _, options, _ = preview_case
+        _run(command, "preview", **options)
+        before = _snapshot(command.state_dir)
+        feedback = follow_up_case["feedback"]
+        operator = follow_up_case["instructions"]
+        draft = json.loads(feedback.read_bytes())
+        instructions = json.loads(operator.read_bytes())
+        for invalid in (
+            feedback.read_bytes().rstrip(b"\n"),
+            (json.dumps({**draft, "brief_sha256": "0" * 64}, sort_keys=True) + "\n").encode(),
+            (json.dumps({**draft, "request": "Please change.\nSecond line."}, sort_keys=True) + "\n").encode(),
+        ):
+            feedback.write_bytes(invalid)
+            operator.write_bytes(_encode({**instructions, "feedback_sha256": _digest(invalid)}))
+            with pytest.raises((OSError, ValueError)):
+                _run(command, "follow-up", **follow_up_case)
+            assert _snapshot(command.state_dir) == before
+
+        feedback.write_text(json.dumps(draft, sort_keys=True) + "\n", encoding="utf-8")
+        operator.write_bytes(_encode({**instructions, "feedback_sha256": "0" * 64}))
+        with pytest.raises((OSError, ValueError)):
+            _run(command, "follow-up", **follow_up_case)
+        assert _snapshot(command.state_dir) == before
+
+    def test_follow_up_refuses_unsafe_inputs_and_invalid_flags(self, command, preview_case, follow_up_case):
+        current, options, _ = preview_case
+        _run(command, "preview", **options)
+        before = _snapshot(command.state_dir)
+        feedback = follow_up_case["feedback"]
+        operator = follow_up_case["instructions"]
+        alias = operator.with_name("alias.json")
+        alias.symlink_to(operator)
+        with pytest.raises((OSError, ValueError)):
+            _run(command, "follow-up", **{**follow_up_case, "instructions": alias})
+
+        for path, safe_mode, unsafe_mode in ((feedback, 0o600, 0o640), (operator.parent, 0o700, 0o750)):
+            path.chmod(unsafe_mode)
+            try:
+                with pytest.raises((OSError, ValueError)):
+                    _run(command, "follow-up", **follow_up_case)
+            finally:
+                path.chmod(safe_mode)
+
+        for flag in ("feedback", "instructions", "page_sha256"):
+            with pytest.raises((OSError, ValueError)):
+                _run(command, "follow-up", **{**follow_up_case, flag: None})
+        with pytest.raises(ValueError):
+            _run(command, "preview", **follow_up_case)
+        with pytest.raises(ValueError):
+            _run(command, "status", expect_sha256=current["receipt_sha256"], instructions=operator)
         assert _snapshot(command.state_dir) == before
 
 
