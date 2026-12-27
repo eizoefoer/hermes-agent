@@ -229,12 +229,33 @@ def _replace_claim(path):
     return _digest(changed)
 
 
+def _assert_join_rejected_before_admission(directory, join, monkeypatch, inputs):
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid join inputs reached build admission")
+
+    quota = _json(receipt(account_id="synthetic-plus-account"))
+    with monkeypatch.context() as patch:
+        patch.setattr(private_preview, "serve_planned_build", unexpected)
+        patch.setattr(private_preview, "resume_planned_build", unexpected)
+        with pytest.raises(ValueError):
+            private_preview.serve_planned_join(
+                directory, join.state_dir, gateway_pid=os.getpid(), **inputs,
+            )
+        with pytest.raises(ValueError):
+            private_preview.resume_planned_join(
+                join.state_dir, **inputs, expect_sha256="1" * 64,
+                previous_quota=quota, quota=quota, quota_sha256=_digest(quota),
+            )
+    assert not list(join.state_dir.iterdir()) and not list(directory.iterdir())
+
+
 @pytest.mark.skipif(
     not hasattr(socket, "SO_PEERCRED") or not hasattr(os, "O_TMPFILE"),
     reason="requires Linux local peer credentials and anonymous files",
 )
 @pytest.mark.parametrize("unit_receipt", [
     "ok", "ready", "held", "changed-capacity", "failed", "wrong-commit", "generated-repair", "unmapped",
+    "lesson-pin",
 ])
 def test_operator_join_only_reviews_both_frozen_units(directory, join, unit_receipt, monkeypatch):
     artifacts = {path.name: path.read_bytes() for path in join.run.iterdir()}
@@ -305,6 +326,12 @@ def test_operator_join_only_reviews_both_frozen_units(directory, join, unit_rece
     inputs = dict(brief=brief, plan=plan, plan_sha256=pin, units=units,
                   expected_tree=joined_plan["expected_tree"],
                   context_sha256=joined_plan["context_sha256"], factory=factory)
+    if unit_receipt == "lesson-pin":
+        _assert_join_rejected_before_admission(
+            directory, join, monkeypatch, dict(inputs, lesson_review_sha256="1" * 64),
+        )
+        assert not phases
+        return
     if unit_receipt == "changed-capacity":
         reserve = private_preview._reserve_planned_build
 
@@ -725,8 +752,7 @@ def _lesson_record_digest(record):
     return _digest(json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
 
 
-def _reviewed_lesson_join(join, *, slot="left", defect=None):
-    files = _generation_files(with_initial=False)
+def _reviewed_lesson_files(files, *, slot="left", defect=None):
     plan = json.loads(files["plan"])
     task = plan["arms"][0]["task_id"]
     brief_arms = {
@@ -798,11 +824,17 @@ def _reviewed_lesson_join(join, *, slot="left", defect=None):
             result["prompt_sha256"] = _digest(prompt)
         files[f"generation/{worker}/result.json"] = _json(result)
     files[_BATCH] = _json(batch)
+    return expected
+
+
+def _reviewed_lesson_join(join, *, slot="left", defect=None):
+    files = _generation_files(with_initial=False)
+    expected = _reviewed_lesson_files(files, slot=slot, defect=defect)
     args = _generated_join(join, files=files)
     if defect == "misplaced-brief":
         (args.run / "generation/brief.json").rename(args.run / "brief.json")
     elif defect == "brief-digest":
-        (args.run / "generation/brief.json").write_bytes(brief + b"\n")
+        (args.run / "generation/brief.json").write_bytes(files["generation/brief.json"] + b"\n")
     return args, expected
 
 
@@ -1117,16 +1149,12 @@ def test_generated_join_rejects_invalid_suite_without_state_changes(captured_sui
 )
 @pytest.mark.parametrize("scenario", [
     "ok", "budgeted", "wrong_image", "failed_worker", "host_mount", "executable", "profile_drift",
+    "reviewed-lesson", "unreviewed-reference",
 ])
 def test_operator_local_generation_joins_once_and_verifies_original_workers(directory, join, scenario, monkeypatch):
     from tests.cli.test_factory_review import _local_inspections
 
     brief = b'{"task_id":"synthetic"}'
-    brief_pin = _digest(brief)
-    reservation = join.state_dir / brief_pin
-    generated = reservation / "generated"
-    generation_run = generated / "generation"
-    run, review = generated / "join", reservation / "review"
     image_pin = "0" * 64 if scenario == "wrong_image" else _IMAGE.removeprefix("sha256:")
 
     joined_plan = json.loads((join.run / "plan.json").read_bytes())
@@ -1134,13 +1162,22 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
     impact = _json(dict(context_files_sha256=joined_plan["context_files_sha256"],
                         review_plan=result["review_plan"], state="review_required",
                         live_dispatch_authorized=False))
-    joined_plan.update(brief_sha256=brief_pin, preview_sha256=_digest(impact),
-                       run=str(run), context_path="context.json")
-    (join.run / "plan.json").write_bytes(_json(joined_plan))
+    joined_plan.update(brief_sha256=_digest(brief), preview_sha256=_digest(impact))
     plan, _ = _worker_plan(joined_plan)
-    pin = _digest(plan)
     files = _generation_files(with_initial=False)
     files.update({"plan": plan, "generation/plan.json": plan, "generation/brief.json": brief})
+    lesson = None
+    if scenario in ("reviewed-lesson", "unreviewed-reference"):
+        defect = "unreviewed-reference" if scenario == "unreviewed-reference" else None
+        lesson = _reviewed_lesson_files(files, defect=defect)
+        plan, brief = files["plan"], files["generation/brief.json"]
+    pin, brief_pin = _digest(plan), _digest(brief)
+    reservation = join.state_dir / brief_pin
+    generated = reservation / "generated"
+    generation_run = generated / "generation"
+    run, review = generated / "join", reservation / "review"
+    joined_plan.update(brief_sha256=brief_pin, run=str(run), context_path="context.json")
+    (join.run / "plan.json").write_bytes(_json(joined_plan))
     batch = json.loads(files[_BATCH])
     for slot, job in batch["jobs"].items():
         job["value"].update(task_id=joined_plan["task_id"], plan_sha256=pin)
@@ -1213,16 +1250,57 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
             (run / name).write_bytes(artifacts[name])
         return artifacts["result.json"]
 
+    inputs = dict(
+        brief=brief, plan=plan, plan_sha256=pin, units=None, expected_tree=None,
+        context_sha256=joined_plan["context_sha256"], local_image_sha256=image_pin,
+        factory=factory, inspect_local=inspect_local,
+    )
+    if scenario == "unreviewed-reference":
+        for bad_pin in (None, lesson["lesson_review_sha256"]):
+            _assert_join_rejected_before_admission(
+                directory, join, monkeypatch, dict(inputs, lesson_review_sha256=bad_pin),
+            )
+        assert not phases
+        return
+    if scenario == "reviewed-lesson":
+        for bad_pin in (None, "0" * 64):
+            _assert_join_rejected_before_admission(
+                directory, join, monkeypatch, dict(inputs, lesson_review_sha256=bad_pin),
+            )
+        assert not phases
+        checks.clear()
+        inputs["lesson_review_sha256"] = lesson["lesson_review_sha256"]
+
     with ThreadPoolExecutor(1) as executor:
         def submit(**options):
             return executor.submit(
                 private_preview.serve_planned_join, directory, join.state_dir,
-                gateway_pid=os.getpid(), brief=brief, plan=plan, plan_sha256=pin,
-                units=None, expected_tree=None, context_sha256=joined_plan["context_sha256"],
-                local_image_sha256=image_pin, factory=factory, inspect_local=inspect_local, timeout=5, **options,
+                gateway_pid=os.getpid(), timeout=5, **inputs, **options,
             )
 
-        if scenario == "budgeted":
+        if scenario == "reviewed-lesson":
+            held_at = NOW - timedelta(minutes=30)
+            account = "synthetic-plus-account"
+            blocked = _json(receipt(sample=held_at, account_id=account, five_hour=100,
+                                    five_hour_reset=int((held_at + timedelta(minutes=1)).timestamp())))
+            held_pins = []
+            monkeypatch.setattr(private_preview, "_budget_now", lambda: held_at)
+            operation = submit(quota=blocked, quota_sha256=_digest(blocked), on_hold=held_pins.append)
+            _request_build(directory, operation, pin, "held")
+            assert operation.result(timeout=5) is None
+            assert not phases and not list(directory.iterdir())
+            capacity = reservation / "capacity.json"
+            held = capacity.read_bytes()
+            assert held_pins == [_digest(held)]
+            fresh = _json(receipt(account_id=account))
+            monkeypatch.setattr(private_preview, "_budget_now", lambda: NOW)
+            checks.clear()
+            verdict = private_preview.resume_planned_join(
+                join.state_dir, **inputs, expect_sha256=held_pins[0], previous_quota=blocked,
+                quota=fresh, quota_sha256=_digest(fresh),
+            )
+            assert capacity.read_bytes() == held
+        elif scenario == "budgeted":
             monkeypatch.setattr(private_preview, "_budget_now", lambda: NOW)
             ready = _json(receipt(account_id="synthetic-plus-account"))
             operation = submit(quota=ready, quota_sha256=_digest(ready))
@@ -1233,9 +1311,11 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
                 operation.result(timeout=3)
             assert not reservation.exists() and not list(directory.iterdir()) and not phases
             return
-        _request_build(directory, operation, pin, "accepted")
-        if scenario in ("ok", "budgeted"):
-            verdict = operation.result(timeout=5)
+        if scenario != "reviewed-lesson":
+            _request_build(directory, operation, pin, "accepted")
+        if scenario in ("ok", "budgeted", "reviewed-lesson"):
+            if scenario != "reviewed-lesson":
+                verdict = operation.result(timeout=5)
             outcome = verdict["outcome"]
             assert verdict["phase"] == "review_required"
             assert outcome["kind"] == "generated_join"
@@ -1249,16 +1329,20 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
             receipt_path = review / f"{_digest(artifacts['plan.json'])}.json"
             saved = receipt_path.read_bytes()
             assert _digest(saved) == verdict["receipt_sha256"]
-            if scenario == "budgeted":
-                claim = reservation / "capacity.json"
+            if scenario in ("budgeted", "reviewed-lesson"):
+                claim = reservation / ("resume.json" if lesson else "capacity.json")
                 claim_pin = _digest(claim.read_bytes())
-                lineage = dict(worker_plan_sha256=pin, claim_sha256=claim_pin,
-                               brief_sha256=brief_pin, resumed_from=None)
-                assert verdict["build_lineage"] == json.loads(saved)["build_lineage"] == lineage
+                if lesson:
+                    assert outcome["lesson"] == json.loads(saved)["outcome"]["lesson"] == lesson
+                else:
+                    lineage = dict(worker_plan_sha256=pin, claim_sha256=claim_pin,
+                                   brief_sha256=brief_pin, resumed_from=None)
+                    assert verdict["build_lineage"] == json.loads(saved)["build_lineage"] == lineage
                 before = _snapshot(reservation)
                 status = _run(evidence, "status", run=generated, state_dir=review,
                               expect_sha256=verdict["receipt_sha256"], worker_plan=generated / "plan",
-                              build_claim=claim, build_claim_sha256=claim_pin, local_image_sha256=image_pin)
+                              build_claim=claim, build_claim_sha256=claim_pin, local_image_sha256=image_pin,
+                              lesson_review_sha256=inputs.get("lesson_review_sha256"))
                 assert status == verdict
                 assert _snapshot(reservation) == before
             else:
