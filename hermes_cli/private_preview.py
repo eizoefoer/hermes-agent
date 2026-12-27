@@ -716,10 +716,18 @@ def serve_planned_join(
     from types import SimpleNamespace
     from hermes_cli import factory_review
     from hermes_cli.factory_comparison import digest, document, require
-    from hermes_cli.factory_outcome import _GIT_ID, _SHA256, _arms, _matches
+    from hermes_cli.factory_outcome import _GIT_ID, _SHA256, _arms, _join_path, _join_tests, _matches
 
     brief_pin = _validate_planned_build(brief, plan, plan_sha256, factory)
-    arms = _arms(document(plan))
+    planned = document(plan)
+    # Generated-output repair is outside the two-commit receipt contract.
+    # Reject incompatible inputs before offering a one-use reservation.
+    require("output_repair" not in planned["budget"])
+    arms = _arms(planned)
+    assignments = {name: [arm["path"]] for name, arm in arms.items()}
+    left, right = arms["left"]["path"], arms["right"]["path"]
+    require(all(map(_join_path, (left, right))) and "context.json" not in (left, right))
+    require(not left.startswith(right + "/") and not right.startswith(left + "/"))
     first = arms["left"]
     require(type(units) is tuple and len(units) == 2 and units[0] != units[1])
     require(all(_matches(_GIT_ID, oid) for oid in (*units, expected_tree)))
@@ -736,6 +744,7 @@ def serve_planned_join(
         require(digest(raw) == first["preview_sha256"])
         impact = document(raw)
         require(_matches(_SHA256, impact["context_files_sha256"]))
+        _join_tests(impact["review_plan"], {left, right})
         require(factory("check-context", *pinned, "--worker-plan", data=brief) == plan)
         return impact
 
@@ -756,10 +765,10 @@ def serve_planned_join(
         result = document(factory("build-join", *options, "--resume-sha256", checkpoint, data=brief))
         raw = factory_review._read(run / "result.json")
         require(factory_review._encode(result) == factory_review._encode(document(raw)))
-        require(result["checkpoint_sha256"] == checkpoint and result["tree"] == expected_tree
-                and result["units"] == list(units) and result["context_files_sha256"] == impact["context_files_sha256"])
+        require(result["checkpoint_sha256"] == checkpoint and result["tree"] == expected_tree)
+        require(result["units"] == list(units) and result["context_files_sha256"] == impact["context_files_sha256"])
         require(all(result[key] == first[key] for key in ("task_id", "base", "brief_sha256", "preview_sha256")))
-        require(result["assignments"] == {name: [arm["path"]] for name, arm in arms.items()})
+        require(result["assignments"] == assignments)
         require(factory_review._encode(result["review_plan"]) == factory_review._encode(impact["review_plan"]))
         retained = document(factory_review._read(run / "plan.json"))
         require(retained["run"] == str(run) and retained["context_path"] == "context.json"

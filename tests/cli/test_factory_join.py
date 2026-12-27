@@ -215,7 +215,7 @@ def _build_lineage_inputs(join, *, decision="ready", mismatch=None):
     not hasattr(socket, "SO_PEERCRED") or not hasattr(os, "O_TMPFILE"),
     reason="requires Linux local peer credentials and anonymous files",
 )
-@pytest.mark.parametrize("unit_receipt", ["ok", "failed", "wrong-commit"])
+@pytest.mark.parametrize("unit_receipt", ["ok", "failed", "wrong-commit", "generated-repair", "unmapped"])
 def test_operator_join_only_reviews_both_frozen_units(directory, join, unit_receipt):
     artifacts = {path.name: path.read_bytes() for path in join.run.iterdir()}
     brief = b'{"task_id":"synthetic"}'
@@ -224,6 +224,8 @@ def test_operator_join_only_reviews_both_frozen_units(directory, join, unit_rece
     run, review = reservation / "join", reservation / "review"
     joined_plan = json.loads(artifacts["plan.json"])
     result = json.loads(artifacts["result.json"])
+    if unit_receipt == "unmapped":
+        result["review_plan"]["tests"]["full_suite"] = True
     impact = _json({
         "context_files_sha256": joined_plan["context_files_sha256"],
         "review_plan": result["review_plan"],
@@ -234,6 +236,8 @@ def test_operator_join_only_reviews_both_frozen_units(directory, join, unit_rece
     result.update(identity)
     artifacts["plan.json"] = _json(joined_plan)
     plan, _ = _worker_plan(joined_plan)
+    if unit_receipt == "generated-repair":
+        plan = _json(dict(json.loads(plan), budget={"generation": 2, "output_repair": 1}))
     pin = _digest(plan)
     units = tuple(joined_plan["units"])
     batch = json.loads(artifacts["build-batch.json"])
@@ -288,6 +292,11 @@ def test_operator_join_only_reviews_both_frozen_units(directory, join, unit_rece
             )
 
         operation = submit()
+        if unit_receipt in ("generated-repair", "unmapped"):
+            with pytest.raises(ValueError):
+                operation.result(timeout=3)
+            assert not reservation.exists() and not list(directory.iterdir()) and not phases
+            return
         _request_build(directory, operation, pin, "accepted")
         if unit_receipt != "ok":
             with pytest.raises(ValueError):
