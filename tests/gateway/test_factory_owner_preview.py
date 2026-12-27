@@ -16,6 +16,8 @@ def test_only_the_observed_native_source_can_spend_the_reply(monkeypatch):
     bindings = {}
     ctx.register_command = lambda name, handler, **kwargs: bindings.update(command=handler, **kwargs) or True
     ctx.register_hook = lambda name, hook: bindings.update(observe=hook)
+    reserve = AsyncMock()
+    monkeypatch.setattr(plugin, "_request_build", reserve)
     reply = AsyncMock()
     monkeypatch.setattr(plugin, "_reply", reply)
     monkeypatch.setattr(plugin, "_read_result", lambda: (42, 56, "fixture"))
@@ -55,5 +57,32 @@ def test_only_the_observed_native_source_can_spend_the_reply(monkeypatch):
         bindings["observe"](event=event)
         await dispatch(source)
         reply.assert_awaited_once_with(bot, 42, "Private preview. fixture")
+
+        # A result witness cannot be upgraded into build authority, nor can
+        # the original command be spent again after a mismatched dispatch.
+        def observe(number, action):
+            event.text = raw.text = "/factory_preview " + action
+            event.message_id = source.message_id = str(number)
+            raw.message_id = number
+            bindings["observe"](event=event)
+
+        async def build():
+            await bindings["command"]("build", source=source, platform="telegram")
+
+        observe(8, "result")
+        await build()
+        observe(9, "build")
+        await dispatch(source)
+        await build()
+        observe(10, "build arguments")
+        await build()
+        reserve.assert_not_awaited()
+        observe(11, "build")
+        await build()
+        observe(11, "build")
+        await build()
+        reserve.assert_awaited_once_with(raw.date.timestamp())
+        assert reply.await_count == 2
+        reply.assert_awaited_with(bot, 42, "Private build reserved. Review required before publication.")
 
     asyncio.run(run())

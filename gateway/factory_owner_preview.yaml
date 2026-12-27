@@ -1,3 +1,3 @@
 name: factory-owner-preview
-version: 1.0.0
-description: Read a previously verified private Factory result in the owner's direct chat.
+version: 1.1.0
+description: Read a verified private result or request one operator-prepared build in the owner's direct chat.
