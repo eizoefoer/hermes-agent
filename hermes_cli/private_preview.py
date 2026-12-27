@@ -696,18 +696,53 @@ def serve_planned_build(
     )
 
 
+def _generate_for_join(factory, root, pinned, brief, plan, plan_sha256, task, image_pin):
+    """Generate once and check both actual isolated executions before assembly."""
+    from hermes_cli import factory_review
+    from hermes_cli.factory_comparison import document, require
+    from hermes_cli.factory_outcome import verify_local_execution, verify_outcome
+
+    root.mkdir(mode=0o700)
+    with (root / "plan").open("xb") as stream:
+        stream.write(plan)
+        stream.flush()
+        os.fsync(stream.fileno())
+    generation = root / "generation"
+    report = document(factory("generate-local", *pinned, "--plan-sha256", plan_sha256,
+                              "--run", generation, data=brief))
+    require(report["state"] == "review_required" and report["candidate_executed"] is False
+            and report["live_dispatch_authorized"] is False and report["task_id"] == task
+            and report["plan_sha256"] == plan_sha256)
+    files = {}
+
+    def read(name):
+        if name not in files:
+            files[name] = factory_review._read(root / name)
+        return files[name]
+
+    require(read("generation/brief.json") == brief)
+    outcome = verify_outcome(read, plan_sha256=plan_sha256, batch_sha256=report["generation_batch_sha256"])
+    factory_review._bind_inspections(read, outcome)
+    execution = verify_local_execution(read, outcome, image_pin)
+    return outcome, execution
+
+
 def serve_planned_join(
     directory, state, *, gateway_pid: int, brief: bytes, plan: bytes, plan_sha256: str,
-    units: tuple[str, str], expected_tree: str, context_sha256: str, factory,
+    units: tuple[str, str] | None, expected_tree: str | None, context_sha256: str, factory,
+    local_image_sha256: str | None = None,
     timeout: int = 300, quota: bytes | None = None, quota_sha256: str | None = None,
     recovery: Future[tuple[bytes, str]] | None = None,
 ):
-    """Offer two approved commits, join once and retain their private review.
+    """Offer one approved pair, join once and retain its private review.
 
     The trusted foreground operator binds factory(*args, data=bytes) to its
     isolated offline profile and fixed source repository. It returns stdout
     bytes or raises on failure. No commands, paths or code come from Telegram.
-    The operator supplies the exact left/right commits and expected tree.
+    Supply exact commits and tree, or set both to None and explicitly opt
+    into two local function workers with an independently verified image
+    digest. The operator must bind that exact offline profile and approve
+    both prompts for local container metadata. No automatic model fallback.
 
     Return False for a duplicate, None for a capacity hold, or the persisted
     review. A gateway acknowledgement means reservation only. Even a failed
@@ -716,11 +751,11 @@ def serve_planned_join(
     from types import SimpleNamespace
     from hermes_cli import factory_review
     from hermes_cli.factory_comparison import digest, document, require
-    from hermes_cli.factory_outcome import _GIT_ID, _SHA256, _arms, _join_path, _join_tests, _matches
+    from hermes_cli.factory_outcome import _GIT_ID, _SHA256, _arms, _join_path, _join_tests, _matches, _plan_prompt
 
     brief_pin = _validate_planned_build(brief, plan, plan_sha256, factory)
     planned = document(plan)
-    # Generated-output repair is outside the two-commit receipt contract.
+    # Both modes use only the original pair, without a generation retry.
     # Reject incompatible inputs before offering a one-use reservation.
     require("output_repair" not in planned["budget"])
     arms = _arms(planned)
@@ -729,11 +764,22 @@ def serve_planned_join(
     require(all(map(_join_path, (left, right))) and "context.json" not in (left, right))
     require(not left.startswith(right + "/") and not right.startswith(left + "/"))
     first = arms["left"]
-    require(type(units) is tuple and len(units) == 2 and units[0] != units[1])
-    require(all(_matches(_GIT_ID, oid) for oid in (*units, expected_tree)))
-    require(first["base"] not in units and _matches(_SHA256, context_sha256))
+    require(_matches(_SHA256, context_sha256))
+    generate = local_image_sha256 is not None
+    if generate:
+        require(units is None and expected_tree is None and _matches(_SHA256, local_image_sha256))
+        for arm in arms.values():
+            source = arm["source"]
+            require(arm["path"].endswith(".py") and arm.get("output_format") == "function-v1"
+                    and "reference" not in arm and len(_plan_prompt(arm)) <= 1536
+                    and "\r" not in source and (not source or source.endswith("\n")))
+    else:
+        require(type(units) is tuple and len(units) == 2 and units[0] != units[1])
+        require(all(_matches(_GIT_ID, oid) for oid in (*units, expected_tree)))
+        require(first["base"] not in units)
     slot = Path(state) / brief_pin
-    run = slot / "join"
+    root = slot / "generated" if generate else slot
+    run = root / "join"
     review = slot / "review"
     context = ("--base", first["base"], "--context-path", "context.json",
                "--context-sha256", context_sha256, "--brief-sha256", brief_pin)
@@ -756,8 +802,16 @@ def serve_planned_join(
         nonlocal verdict
         require(received == brief)
         impact = check_inputs()
-        options = (*pinned, "--units", *units, "--expect-tree", expected_tree,
-                   "--context-files-sha256", impact["context_files_sha256"], "--run", run)
+        generation = execution = None
+        if generate:
+            generation, execution = _generate_for_join(
+                factory, root, pinned, brief, plan, plan_sha256, first["task_id"], local_image_sha256,
+            )
+            inputs = ("--from-brief", "--retained-run", root / "generation",
+                      "--generation-batch-sha256", generation["batch_sha256"])
+        else:
+            inputs = ("--units", *units, "--expect-tree", expected_tree)
+        options = (*pinned, *inputs, "--context-files-sha256", impact["context_files_sha256"], "--run", run)
         prepared = document(factory("build-join", *options, "--prepare-only", data=brief))
         checkpoint = prepared["checkpoint_sha256"]
         require(prepared["state"] == "awaiting_join" and prepared["live_dispatch_authorized"] is False
@@ -765,8 +819,11 @@ def serve_planned_join(
         result = document(factory("build-join", *options, "--resume-sha256", checkpoint, data=brief))
         raw = factory_review._read(run / "result.json")
         require(factory_review._encode(result) == factory_review._encode(document(raw)))
-        require(result["checkpoint_sha256"] == checkpoint and result["tree"] == expected_tree)
-        require(result["units"] == list(units) and result["context_files_sha256"] == impact["context_files_sha256"])
+        require(result["checkpoint_sha256"] == checkpoint and result["context_files_sha256"] == impact["context_files_sha256"])
+        if generate:
+            require(result["units"] is None and result["generation_batch_sha256"] == generation["batch_sha256"])
+        else:
+            require(result["tree"] == expected_tree and result["units"] == list(units))
         require(all(result[key] == first[key] for key in ("task_id", "base", "brief_sha256", "preview_sha256")))
         require(result["assignments"] == assignments)
         require(factory_review._encode(result["review_plan"]) == factory_review._encode(impact["review_plan"]))
@@ -780,10 +837,14 @@ def serve_planned_join(
         # Use the same receipt lock, full worker/patch verifier and readback
         # as 'hermes factory review'. Never accept stdout as a verdict.
         review.mkdir(mode=0o700)
-        args = SimpleNamespace(action="review", run=run, state_dir=review, join_sha256=result_pin,
+        args = SimpleNamespace(action="review", run=root if generate else run,
+                               state_dir=review, join_sha256=result_pin,
+                               generation_plan_sha256=plan_sha256 if generate else None,
                                manifest_sha256=None, expect_sha256=None, quota=None, quota_sha256=None,
                                previous_quota=None)
-        verdict = factory_review.run(args, now=_budget_now())
+        verdict = factory_review.run(args, now=_budget_now(), expected_generation=generation)
+        if generate:
+            verdict["local_execution"] = execution
 
     accepted = serve_planned_build(
         directory, state, gateway_pid=gateway_pid, brief=brief, plan=plan, plan_sha256=plan_sha256,
