@@ -2,7 +2,10 @@ from argparse import Namespace
 from datetime import timedelta
 import json
 import os
+from pathlib import Path
 import stat
+import subprocess
+import sys
 
 import pytest
 
@@ -760,6 +763,31 @@ def test_refuses_symlinked_ancestor_before_writing(command, tmp_path):
     with pytest.raises((OSError, ValueError)):
         _run(command, state_dir=other / "state")
     assert not list(command.state_dir.iterdir())
+
+
+def test_follow_up_help_leaves_the_profile_untouched(tmp_path):
+    profile = tmp_path / "profile"
+    profile.mkdir(mode=0o700)
+    dotenv = profile / ".env"
+    dotenv.write_bytes(b"SYNTHETIC_EXAMPLE=before\x00after\n")
+    dotenv.chmod(0o600)
+    before = _snapshot(tmp_path)
+    env = dict(HOME=str(tmp_path), HERMES_HOME=str(profile), USERPROFILE=str(tmp_path))
+    if sys.platform == "win32":
+        env["SystemRoot"] = os.environ["SystemRoot"]
+
+    result = subprocess.run(
+        [sys.executable, "-B", "-s", "-m", "hermes_cli.main", "factory", "follow-up", "--help"],
+        cwd=Path(__file__).resolve().parents[2],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--feedback" in result.stdout
+    assert "--instructions" in result.stdout
+    assert _snapshot(tmp_path) == before
 
 
 def test_without_effective_uid_refuses_before_writing(command, monkeypatch):
