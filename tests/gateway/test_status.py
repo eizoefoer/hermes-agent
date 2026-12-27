@@ -5,7 +5,11 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
+import hermes_cli
 from gateway import status
+from hermes_cli import build_info
 
 
 class TestGatewayPidState:
@@ -27,7 +31,6 @@ class TestGatewayPidState:
         termination-wait would both write to gateway.pid, silently overwriting
         each other and leaving multiple gateway instances alive (#11718).
         """
-        import pytest
 
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 
@@ -246,6 +249,67 @@ class TestGatewayPidState:
 
 
 class TestGatewayRuntimeStatus:
+    @pytest.fixture
+    def isolated_code_identity(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setattr(build_info, "_BUILD_SHA_FILE", tmp_path / "build_sha")
+        status._runtime_code_identity.cache_clear()
+        yield
+        status._runtime_code_identity.cache_clear()
+
+    def test_runtime_identity_replaces_old_process_and_stays_frozen(
+        self, tmp_path, monkeypatch, isolated_code_identity
+    ):
+        sha = "a1" * 20
+        build_info._BUILD_SHA_FILE.write_text(sha)
+        monkeypatch.setattr(hermes_cli, "__version__", "current-version")
+        state_path = tmp_path / "gateway_state.json"
+        state_path.write_text(json.dumps({
+            "pid": 99999,
+            "code_sha": "b" * 40,
+            "code_version": "old-version",
+            "platforms": {"telegram": {"state": "connected", "error_code": None}},
+        }))
+
+        status.write_runtime_status(gateway_state="running")
+        payload = status.read_runtime_status()
+        assert payload["code_sha"] == sha
+        assert payload["code_version"] == "current-version"
+        assert payload["platforms"]["telegram"] == {"state": "connected", "error_code": None}
+
+        build_info._BUILD_SHA_FILE.write_text("c" * 40)
+        monkeypatch.setattr(hermes_cli, "__version__", "later-version")
+        payload.update(code_sha="d" * 40, code_version="tampered-version")
+        state_path.write_text(json.dumps(payload))
+        status.write_runtime_status(platform="discord", platform_state="connected")
+        payload = status.read_runtime_status()
+        assert payload["code_sha"] == sha
+        assert payload["code_version"] == "current-version"
+        assert payload["platforms"]["telegram"] == {"state": "connected", "error_code": None}
+        assert payload["platforms"]["discord"]["state"] == "connected"
+
+    @pytest.mark.parametrize("build_sha", [None, "", "0" * 40, "a" * 39, "a" * 41, "A" * 40, "g" * 40])
+    def test_runtime_identity_rejects_missing_or_malformed_sha(
+        self, tmp_path, monkeypatch, isolated_code_identity, build_sha
+    ):
+        monkeypatch.setattr(hermes_cli, "__version__", "current-version")
+        if build_sha is not None:
+            build_info._BUILD_SHA_FILE.write_text(build_sha)
+        (tmp_path / "gateway_state.json").write_text(json.dumps({
+            "code_sha": "b" * 40,
+            "code_version": "old-version",
+            "platforms": {},
+        }))
+
+        status.write_runtime_status(gateway_state="running")
+        payload = status.read_runtime_status()
+        assert payload["code_sha"] is None
+        assert payload["code_version"] == "current-version"
+
+        build_info._BUILD_SHA_FILE.write_text("a" * 40)
+        status.write_runtime_status(gateway_state="running")
+        assert status.read_runtime_status()["code_sha"] is None
+
     def test_write_json_file_uses_atomic_json_write(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         calls = []
