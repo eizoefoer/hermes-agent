@@ -325,7 +325,7 @@ def _encode(obj):
     return (json.dumps(obj, sort_keys=True, allow_nan=False, separators=(",", ":")) + "\n").encode()
 
 
-def _transition(args, now, outcome, compare, old):
+def _transition(args, now, outcome, compare, old, *, paired=False):
     action = args.action
     joined = getattr(args, "join_sha256", None) is not None
     identity = {"join_sha256": args.join_sha256} if joined else {"manifest_sha256": args.manifest_sha256}
@@ -339,7 +339,7 @@ def _transition(args, now, outcome, compare, old):
     require(old is not None and identity.items() <= old.items()
             and old["outcome"] == outcome and old["state"] == "review_required"
             and old["live_dispatch_authorized"] is False)
-    if joined:
+    if joined and not paired:
         require(old["phase"] in {"waiting_for_capacity", "review_required"})
     if old["phase"] == "waiting_for_capacity":
         require(old["comparison"] is None and old["budget"]["decision"] == "hold")
@@ -535,6 +535,30 @@ def _lesson_delta(control, guided):
                 recommendation="consider_for_review" if recommend else "withhold")
 
 
+def _guided_order(action, result, delta, execution_pin):
+    """Reconstruct the pinned review chain before changing only the operator's test order."""
+    phase = result["phase"]
+    initial = dict(result, phase="review_required")
+    for field in ("prioritized_from", "restored_from", "order_evidence_sha256"):
+        initial.pop(field, None)
+    evidence = digest(_encode([delta, execution_pin]))
+    priority = dict(initial, phase="prioritized", prioritized_from=digest(_encode(initial)),
+                    order_evidence_sha256=evidence)
+    restored = dict(priority, phase="rolled_back", restored_from=digest(_encode(priority)))
+    chain = {"review_required": initial, "prioritized": priority, "rolled_back": restored}
+    require(_encode(result) == _encode(chain[phase]))
+    if phase != "review_required" or action == "prioritize":
+        require(delta["recommendation"] == "consider_for_review")
+    if action == "prioritize":
+        require(phase == "review_required")
+        return priority
+    if action == "rollback":
+        require(phase == "prioritized")
+        return restored
+    require(action == "status")
+    return result
+
+
 def run(args, *, now, expected_generation=None, admission=None):
     control = getattr(args, "compare_control", None)
     claim = getattr(args, "control_build_claim", None)
@@ -546,23 +570,29 @@ def run(args, *, now, expected_generation=None, admission=None):
     # snapshots we verified, never a status blob or a reopened run directory.
     from argparse import Namespace
 
-    require(args.action == "status" and admission is expected_generation is None)
+    require(args.action in {"status", "prioritize", "rollback"} and admission is expected_generation is None)
     require(args.lesson_review_sha256 and args.local_image_sha256 and args.generation_plan_sha256 and args.execution)
     root, state, joined, plan, receipt, capture, pin = control
-    baseline = Namespace(**dict(vars(args), run=Path(root), state_dir=Path(state), join_sha256=joined,
+    inspection = Namespace(**dict(vars(args), action="status"))
+    baseline = Namespace(**dict(vars(inspection), run=Path(root), state_dir=Path(state), join_sha256=joined,
                                 generation_plan_sha256=plan, expect_sha256=receipt, execution=Path(capture),
                                 execution_sha256=pin, lesson_review_sha256=None, compare_control=None,
                                 worker_plan=None, build_claim=None, build_claim_sha256=None))
     if claim is not None:
         worker_plan, claim_path, baseline.build_claim_sha256 = claim
         baseline.worker_plan, baseline.build_claim = Path(worker_plan), Path(claim_path)
+    if args.action != "status":
+        # The two run trees are evidence. Even an otherwise valid guided
+        # receipt inside either tree must never be a write target.
+        target = args.state_dir.resolve(strict=True)
+        for directory in (args.run, baseline.run):
+            source = directory.resolve(strict=True)
+            require(not target.is_relative_to(source) and not source.is_relative_to(target))
     plain, (original, workers) = _run_one(baseline, now=now, match=True)
-    guided, (current, others) = _run_one(args, now=now, match=True)
-    require(original == current and len(workers | others) == 4)
-    return dict(guided, lesson_comparison=_lesson_delta(plain, guided))
+    return _run_one(inspection, now=now, paired=(args.action, plain, original, workers))
 
 
-def _run_one(args, *, now, expected_generation=None, admission=None, match=False):
+def _run_one(args, *, now, expected_generation=None, admission=None, match=False, paired=None):
     """Recheck inputs on every read and serialize same-state operator handoff."""
     get_effective_uid = getattr(os, "geteuid", None)
     if get_effective_uid is None or os.name != "posix":
@@ -625,11 +655,12 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             require(old is None)
         if old is not None and "build_lineage" in old:
             require("build_lineage" in lineage and old["build_lineage"] == lineage["build_lineage"])
-        result = _transition(args, now, outcome, compare, old)
+        result = _transition(args, now, outcome, compare, old, paired=paired is not None)
         if admission is not None:
             result = dict(result, **lineage)
         if observe:
-            require(result["phase"] == "review_required")
+            require(result["phase"] == "review_required"
+                    or (paired is not None and result["phase"] in {"prioritized", "rolled_back"}))
             lineage["observed_test"] = _observed_test(args, outcome, read)
         if worker_files is not None:
             # A budget hold defers comparison. Never save it as a checked pair.
@@ -646,6 +677,16 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             lineage["local_execution"] = verify_local_execution(
                 lambda name: _read(Path(name), parent=inputs), verified, image_pin,
             )
+        if paired is not None:
+            # Finish all matching under the guided lock, before the existing
+            # compare-and-replace. Never write to the control or source inputs.
+            action, plain, original, workers = paired
+            observed = lineage["observed_test"]
+            current, others = _match_inputs(read, outcome, observed)
+            require(original == current and len(workers | others) == 4)
+            delta = _lesson_delta(plain, dict(result, **lineage))
+            lineage["lesson_comparison"] = delta
+            result = _guided_order(action, result, delta, observed["execution_sha256"])
         encoded = _encode(result)
         if result is not old:
             _save(fd, name, raw, encoded)
@@ -661,6 +702,9 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             order = []
         elif comparison is None:
             order = outcome["selected_tests"]
+            if result["phase"] == "prioritized":
+                fixed = set(lineage["lesson_comparison"]["fixed"])
+                order = sorted(order, key=lambda path: path not in fixed)
         else:
             order = (comparison["lesson"]["order"] if result["phase"] == "prioritized"
                      else comparison["baseline_order"])
