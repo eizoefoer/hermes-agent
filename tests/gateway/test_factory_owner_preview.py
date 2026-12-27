@@ -133,6 +133,11 @@ async def _send_local_response(peer, response):
 def owner_build_preview(monkeypatch):
     if not hasattr(os, "geteuid") or not hasattr(os, "O_NOFOLLOW"):
         pytest.skip("requires POSIX file ownership checks")
+    # The gateway suite substitutes the optional Telegram package. Keep the
+    # options passed by the handler inspectable with or without that package.
+    import telegram
+
+    monkeypatch.setattr(telegram, "LinkPreviewOptions", NS)
     destination = "https://fixture.invalid/private-receipt"
     monkeypatch.setattr(plugin, "_read_result", lambda: (42, 56, destination))
     bindings, bot, event = _registered_preview("build")
