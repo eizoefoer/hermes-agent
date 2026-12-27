@@ -485,12 +485,11 @@ _PREVIEW_SHA256 = _digest(_PREVIEW_PAGE)
 _BROWSER_LOG = f"Synthetic owner received 200. Exact response SHA-256 {_PREVIEW_SHA256}\n".encode()
 
 
-@pytest.fixture
-def preview_case(command, request):
+def _add_preview_evidence(command, extra=None):
     evidence = {
         "index.html": _PREVIEW_PAGE, "render.exit": b"0\n",
         "browser.exit": b"0\n", "browser.log": _BROWSER_LOG,
-        **getattr(request, "param", {}),
+        **(extra or {}),
     }
     manifest = command.run / "verified-inputs.sha256"
     entries = {}
@@ -503,6 +502,11 @@ def preview_case(command, request):
     pinned_manifest = "".join(f"{digest}  {name}\n" for name, digest in sorted(entries.items())).encode()
     manifest.write_bytes(pinned_manifest)
     command.manifest_sha256 = _digest(pinned_manifest)
+
+
+@pytest.fixture
+def preview_case(command, request):
+    _add_preview_evidence(command, getattr(request, "param", {}))
     generated = _run(command, **_generated_options(command))
     current = _run(command)
     options = dict(
@@ -513,14 +517,12 @@ def preview_case(command, request):
     return current, options, command.state_dir / (brief_pin + ".html")
 
 
-@pytest.fixture
-def follow_up_case(preview_case, tmp_path):
-    _, options, page = preview_case
+def _follow_up_inputs(tmp_path, brief):
     private = tmp_path / "owner-inputs"
     private.mkdir(mode=0o700)
-    feedback = private / f"{page.stem}.json"
+    feedback = private / f"{brief}.json"
     draft = dict(
-        brief_sha256=page.stem, request="Please change the example.",
+        brief_sha256=brief, request="Please change the example.",
         state="review_required", live_dispatch_authorized=False,
     )
     feedback.write_text(json.dumps(draft, sort_keys=True) + "\n", encoding="utf-8")
@@ -532,7 +534,13 @@ def follow_up_case(preview_case, tmp_path):
         right="Write one function right that returns 3.",
     )))
     instructions.chmod(0o600)
-    return {**options, "feedback": feedback, "instructions": instructions}
+    return {"feedback": feedback, "instructions": instructions}
+
+
+@pytest.fixture
+def follow_up_case(preview_case, tmp_path):
+    _, options, page = preview_case
+    return {**options, **_follow_up_inputs(tmp_path, page.stem)}
 
 
 @pytest.mark.parametrize("command", ["continuity"], indirect=True)
@@ -800,14 +808,7 @@ def test_without_effective_uid_refuses_before_writing(command, monkeypatch):
 
 @pytest.fixture
 def correction_claim_case(command, tmp_path, request):
-    manifest = command.run / "verified-inputs.sha256"
-    entries = dict(line.split("  ", 1)[::-1] for line in manifest.read_text().splitlines())
-    for name, data in {"index.html": _PREVIEW_PAGE, "render.exit": b"0\n",
-                       "browser.exit": b"0\n", "browser.log": _BROWSER_LOG}.items():
-        (command.run / name).write_bytes(data)
-        entries[name] = _digest(data)
-    manifest.write_bytes("".join(f"{pin}  {name}\n" for name, pin in sorted(entries.items())).encode())
-    command.manifest_sha256 = _digest(manifest.read_bytes())
+    _add_preview_evidence(command)
     plan = (command.run / "plan").read_bytes()
     plan_path = tmp_path / "worker-plan.json"
     plan_path.write_bytes(plan)
@@ -828,17 +829,7 @@ def correction_claim_case(command, tmp_path, request):
     first = factory_review.run(args, now=NOW, admission=admission)
     corrected = _run(command)
     pins = dict(expect_sha256=corrected["receipt_sha256"], generated_review_sha256=first["receipt_sha256"])
-    private = tmp_path / "owner-inputs"
-    private.mkdir(mode=0o700)
-    feedback = private / "feedback.json"
-    feedback.write_bytes(_encode(dict(brief_sha256=brief, request="Please change the example.",
-                                      state="review_required", live_dispatch_authorized=False)))
-    feedback.chmod(0o600)
-    instructions = private / "instructions.json"
-    instructions.write_bytes(_encode(dict(feedback_sha256=_digest(feedback.read_bytes()),
-                                          left="Write one function left that returns 2.",
-                                          right="Write one function right that returns 3.")))
-    instructions.chmod(0o600)
+    follow_up = _follow_up_inputs(tmp_path, brief)
     alternate_root = tmp_path / "alternate-admission"
     alternate_root.mkdir(mode=0o700)
     accepted, alternate_pin = private_preview._reserve_planned_build(
@@ -847,7 +838,7 @@ def correction_claim_case(command, tmp_path, request):
     assert accepted
     alternate = dict(options, build_claim=alternate_root / brief / "capacity.json",
                      build_claim_sha256=alternate_pin)
-    return first, pins, options, alternate, dict(feedback=feedback, instructions=instructions)
+    return first, pins, options, alternate, follow_up
 
 
 def _correction_claim_action(command, action, pins, claim, follow_up):
