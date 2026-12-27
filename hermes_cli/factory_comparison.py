@@ -99,9 +99,12 @@ def _transcript(raw, exit_code, suites):
     return list(cases), list(failures), count
 
 
-def _worker_edit(arm, raw):
+def _worker_edit(arm, raw, *, reviewed_lesson=None):
     """Match the function-v1 producer's append rule without executing its output."""
-    require(arm.get("output_format") == "function-v1" and "reference" not in arm)
+    require(arm.get("output_format") == "function-v1")
+    if "reference" in arm:
+        require(reviewed_lesson and reviewed_lesson["slot"] == arm["slot"]
+                and reviewed_lesson["lesson_review_sha256"] == arm["lesson_review_sha256"])
     text = raw.removesuffix(b" [end of text]\n\n\n").decode()
     if text.startswith("```"):
         block = re.fullmatch(r"```python\r?\n(.*?\n)```[ \t\r\n]*", text, re.S)
@@ -113,6 +116,14 @@ def _worker_edit(arm, raw):
     except (SyntaxError, RecursionError, OverflowError):
         raise ValueError("invalid worker function") from None
     require(len(body) == 1 and isinstance(body[0], ast.FunctionDef) and not body[0].decorator_list)
+    if "reference" in arm:
+        # Match the producer's reference-only rule without rewriting worker bytes.
+        import io
+        import tokenize
+
+        require(not any(isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
+                        and isinstance(n.value.value, str) for n in ast.walk(body[0])))
+        require(not any(t.type == tokenize.COMMENT for t in tokenize.generate_tokens(io.StringIO(text).readline)))
     source = arm["source"]
     return ((source + "\n\n" if source else "") + text + ("" if text.endswith("\n") else "\n")).encode()
 

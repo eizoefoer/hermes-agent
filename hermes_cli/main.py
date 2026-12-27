@@ -11435,6 +11435,10 @@ def _add_factory_arguments(factory_parser):
         "--generation-plan-sha256",
         help="For a generated pair, pin RUN/plan and use --join-sha256 for RUN/join/result.json",
     )
+    factory_parser.add_argument(
+        "--lesson-review-sha256",
+        help="Verify one retained direct lesson against its independent review pin, generation plan and join",
+    )
     factory_parser.add_argument("--state-dir", required=True, type=Path, help="Separate existing private directory (0700)")
     factory_parser.add_argument("--expect-sha256", help="Last returned receipt_sha256 (required after review)")
     factory_parser.add_argument("--quota", type=Path, help="Optional paired Plus receipt for a budget-gated handoff")
