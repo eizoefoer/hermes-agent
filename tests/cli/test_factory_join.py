@@ -521,7 +521,7 @@ def test_generated_join_requires_explicit_generation_opt_in(join):
     not hasattr(socket, "SO_PEERCRED") or not hasattr(os, "O_TMPFILE"),
     reason="requires Linux local peer credentials and anonymous files",
 )
-@pytest.mark.parametrize("scenario", ["ok", "wrong_image", "failed_worker", "host_mount"])
+@pytest.mark.parametrize("scenario", ["ok", "wrong_image", "failed_worker", "host_mount", "executable", "profile_drift"])
 def test_operator_local_generation_joins_once_and_verifies_original_workers(directory, join, scenario):
     from tests.cli.test_factory_review import _local_inspections
 
@@ -559,6 +559,18 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
     checkpoint = json.loads(artifacts["result.json"])["checkpoint_sha256"]
     prepared = ("plan.json", "build.started", "build-batch.json", "left.patch", "right.patch")
     checks, phases = [], []
+
+    def inspect_local(base, paths):
+        assert base == joined_plan["base"] and paths == ["left.py", "right.py"]
+        image = "sha256:" + image_pin
+        if scenario == "profile_drift":
+            image = "sha256:" + "9" * 64
+        entries = {}
+        for arm in json.loads(plan)["arms"]:
+            mode = "100755" if scenario == "executable" and arm["slot"] == "right" else "100644"
+            data = arm["source"].encode()
+            entries[arm["path"]] = (mode, _git_blob_id(data), data)
+        return image, entries
 
     def factory(command, *arguments, data=b""):
         args = tuple(os.fspath(arg) for arg in arguments)
@@ -611,10 +623,15 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
                 private_preview.serve_planned_join, directory, join.state_dir,
                 gateway_pid=os.getpid(), brief=brief, plan=plan, plan_sha256=pin,
                 units=None, expected_tree=None, context_sha256=joined_plan["context_sha256"],
-                local_image_sha256=image_pin, factory=factory, timeout=5,
+                local_image_sha256=image_pin, factory=factory, inspect_local=inspect_local, timeout=5,
             )
 
         operation = submit()
+        if scenario in ("executable", "profile_drift"):
+            with pytest.raises(ValueError):
+                operation.result(timeout=3)
+            assert not reservation.exists() and not list(directory.iterdir()) and not phases
+            return
         _request_build(directory, operation, pin, "accepted")
         if scenario == "ok":
             verdict = operation.result(timeout=5)

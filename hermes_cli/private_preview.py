@@ -730,7 +730,7 @@ def _generate_for_join(factory, root, pinned, brief, plan, plan_sha256, task, im
 def serve_planned_join(
     directory, state, *, gateway_pid: int, brief: bytes, plan: bytes, plan_sha256: str,
     units: tuple[str, str] | None, expected_tree: str | None, context_sha256: str, factory,
-    local_image_sha256: str | None = None,
+    local_image_sha256: str | None = None, inspect_local=None,
     timeout: int = 300, quota: bytes | None = None, quota_sha256: str | None = None,
     recovery: Future[tuple[bytes, str]] | None = None,
 ):
@@ -742,7 +742,9 @@ def serve_planned_join(
     Supply exact commits and tree, or set both to None and explicitly opt
     into two local function workers with an independently verified image
     digest. The operator must bind that exact offline profile and approve
-    both prompts for local container metadata. No automatic model fallback.
+    both prompts for local container metadata. Supply inspect_local(base, paths)
+    returning that profile's LOCAL_IMAGE and tree_entries(root, base, paths).
+    No automatic model fallback.
 
     Return False for a duplicate, None for a capacity hold, or the persisted
     review. A gateway acknowledgement means reservation only. Even a failed
@@ -751,7 +753,9 @@ def serve_planned_join(
     from types import SimpleNamespace
     from hermes_cli import factory_review
     from hermes_cli.factory_comparison import digest, document, require
-    from hermes_cli.factory_outcome import _GIT_ID, _SHA256, _arms, _join_path, _join_tests, _matches, _plan_prompt
+    from hermes_cli.factory_outcome import (
+        _GIT_ID, _SHA256, _arms, _git_blob_oid, _join_path, _join_tests, _matches, _plan_prompt,
+    )
 
     brief_pin = _validate_planned_build(brief, plan, plan_sha256, factory)
     planned = document(plan)
@@ -768,12 +772,14 @@ def serve_planned_join(
     generate = local_image_sha256 is not None
     if generate:
         require(units is None and expected_tree is None and _matches(_SHA256, local_image_sha256))
+        require(callable(inspect_local))
         for arm in arms.values():
             source = arm["source"]
             require(arm["path"].endswith(".py") and arm.get("output_format") == "function-v1"
                     and "reference" not in arm and len(_plan_prompt(arm)) <= 1536
                     and "\r" not in source and (not source or source.endswith("\n")))
     else:
+        require(inspect_local is None)
         require(type(units) is tuple and len(units) == 2 and units[0] != units[1])
         require(all(_matches(_GIT_ID, oid) for oid in (*units, expected_tree)))
         require(first["base"] not in units)
@@ -792,6 +798,12 @@ def serve_planned_join(
         require(_matches(_SHA256, impact["context_files_sha256"]))
         _join_tests(impact["review_plan"], {left, right})
         require(factory("check-context", *pinned, "--worker-plan", data=brief) == plan)
+        if generate:
+            image, entries = inspect_local(first["base"], [left, right])
+            require(image == "sha256:" + local_image_sha256)
+            for arm in arms.values():
+                data = arm["source"].encode()
+                require(entries.get(arm["path"]) == ("100644", _git_blob_oid(data), data))
         return impact
 
     # Refuse drift both before advertising the offer and after the wait.
@@ -819,7 +831,8 @@ def serve_planned_join(
         result = document(factory("build-join", *options, "--resume-sha256", checkpoint, data=brief))
         raw = factory_review._read(run / "result.json")
         require(factory_review._encode(result) == factory_review._encode(document(raw)))
-        require(result["checkpoint_sha256"] == checkpoint and result["context_files_sha256"] == impact["context_files_sha256"])
+        require(result["checkpoint_sha256"] == checkpoint
+                and result["context_files_sha256"] == impact["context_files_sha256"])
         if generate:
             require(result["units"] is None and result["generation_batch_sha256"] == generation["batch_sha256"])
         else:
