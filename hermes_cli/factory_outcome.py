@@ -448,10 +448,10 @@ def _lesson_binding(item, task, pin):
                 reference_sha256=sha256(text.encode()).hexdigest())
 
 
-def _join_lesson(read, arms, pin):
+def _join_lesson(raw, arms, pin):
     """Verify one previously reviewed input. This grants no authority to select or run it."""
     task = arms["left"]["task_id"]
-    raw = _evidence(read, "generation/brief.json", digest=arms["left"]["brief_sha256"])
+    require(_matches(_SHA256, pin) and sha256(raw).hexdigest() == arms["left"]["brief_sha256"])
     brief = _json(raw, "lesson brief")
     require(brief.keys() == {"task_id", "output_format", "arms"} and brief["task_id"] == task
             and brief["output_format"] == "function-v1" and isinstance(brief["arms"], list)
@@ -488,7 +488,7 @@ def _join_generation(read, join_plan, plan_sha256, lesson_pin):
     lesson = None
     if lesson_pin is not None:
         require("output_repair" not in plan["budget"])
-        lesson = _join_lesson(read, arms, lesson_pin)
+        lesson = _join_lesson(_evidence(read, "generation/brief.json"), arms, lesson_pin)
     edits = {}
     for slot, arm in arms.items():
         if (any(arm[key] != join_plan[key] for key in ("task_id", "base", "brief_sha256", "preview_sha256"))

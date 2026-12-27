@@ -751,7 +751,7 @@ def _generate_for_join(factory, root, pinned, brief, plan, plan_sha256, task, im
 def serve_planned_join(
     directory, state, *, gateway_pid: int, brief: bytes, plan: bytes, plan_sha256: str,
     units: tuple[str, str] | None, expected_tree: str | None, context_sha256: str, factory,
-    local_image_sha256: str | None = None, inspect_local=None,
+    local_image_sha256: str | None = None, inspect_local=None, lesson_review_sha256: str | None = None,
     timeout: int = 300, quota: bytes | None = None, quota_sha256: str | None = None,
     recovery: Future[tuple[bytes, str]] | None = None,
     on_hold=None,
@@ -766,6 +766,8 @@ def serve_planned_join(
     digest. The operator must bind that exact offline profile and approve
     both prompts for local container metadata. Supply inspect_local(base, paths)
     returning that profile's LOCAL_IMAGE and tree_entries(root, base, paths).
+    To include one direct reviewed lesson, also supply its independent
+    review digest. This is an operator input, never a gateway argument.
     No automatic model fallback.
 
     Return False for a duplicate, None for a capacity hold, or the persisted
@@ -789,19 +791,20 @@ def serve_planned_join(
         )
 
     return _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context_sha256,
-                         factory, local_image_sha256, inspect_local, offer)
+                         factory, local_image_sha256, inspect_local, lesson_review_sha256, offer)
 
 
 def resume_planned_join(
     state, *, brief: bytes, plan: bytes, plan_sha256: str,
     units: tuple[str, str] | None, expected_tree: str | None, context_sha256: str, factory,
     expect_sha256: str, previous_quota: bytes, quota: bytes, quota_sha256: str,
-    local_image_sha256: str | None = None, inspect_local=None,
+    local_image_sha256: str | None = None, inspect_local=None, lesson_review_sha256: str | None = None,
 ):
     """Resume one pre-dispatch join hold without another gateway request.
 
     The operator must again authorize the trusted offline profile and supply
-    the original inputs, the on_hold pin and the two quota observations.
+    the original inputs (including the same independent review pin for a
+    guided worker), the on_hold pin and the two quota observations.
     The claim is spent before dispatch, even if a subsequent worker fails.
     """
     def resume(build, binding):
@@ -812,16 +815,16 @@ def resume_planned_join(
         )
 
     return _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context_sha256,
-                         factory, local_image_sha256, inspect_local, resume)
+                         factory, local_image_sha256, inspect_local, lesson_review_sha256, resume)
 
 
 def _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context_sha256,
-                  factory, local_image_sha256, inspect_local, admit):
+                  factory, local_image_sha256, inspect_local, lesson_review_sha256, admit):
     from types import SimpleNamespace
     from hermes_cli import factory_review
     from hermes_cli.factory_comparison import digest, document, require
     from hermes_cli.factory_outcome import (
-        _GIT_ID, _SHA256, _arms, _git_blob_oid, _join_path, _join_tests, _matches, _plan_prompt,
+        _GIT_ID, _SHA256, _arms, _git_blob_oid, _join_lesson, _join_path, _join_tests, _matches, _plan_prompt,
     )
 
     brief_pin = _validate_planned_build(brief, plan, plan_sha256, factory)
@@ -840,13 +843,19 @@ def _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context
     if generate:
         require(units is None and expected_tree is None and _matches(_SHA256, local_image_sha256))
         require(callable(inspect_local))
+        # The existing reservation binds the complete plan and brief, including
+        # the review digest. Recheck the operator's pin even on a held transfer.
+        if lesson_review_sha256 is not None:
+            _join_lesson(brief, arms, lesson_review_sha256)
+        else:
+            require(all("reference" not in arm for arm in arms.values()))
         for arm in arms.values():
             source = arm["source"]
             require(arm["path"].endswith(".py") and arm.get("output_format") == "function-v1"
-                    and "reference" not in arm and len(_plan_prompt(arm)) <= 1536
+                    and len(_plan_prompt(arm)) <= 1536
                     and "\r" not in source and (not source or source.endswith("\n")))
     else:
-        require(inspect_local is None)
+        require(inspect_local is None and lesson_review_sha256 is None)
         require(type(units) is tuple and len(units) == 2 and units[0] != units[1])
         require(all(_matches(_GIT_ID, oid) for oid in (*units, expected_tree)))
         require(first["base"] not in units)
@@ -920,6 +929,7 @@ def _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context
         args = SimpleNamespace(action="review", run=root if generate else run,
                                state_dir=review, join_sha256=result_pin,
                                generation_plan_sha256=plan_sha256 if generate else None,
+                               lesson_review_sha256=lesson_review_sha256,
                                manifest_sha256=None, expect_sha256=None, quota=None, quota_sha256=None,
                                previous_quota=None)
         # Use the publication pin from admission, never a hash derived
