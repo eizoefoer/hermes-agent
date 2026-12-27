@@ -1,6 +1,7 @@
 from argparse import Namespace
 from datetime import timedelta
 import json
+import os
 import stat
 
 import pytest
@@ -521,7 +522,11 @@ class TestOwnerPreview:
         before = _snapshot(command.state_dir)
         inputs = _snapshot(command.run)
 
-        result = _run(command, "preview", **options)
+        previous_mask = os.umask(0o277 if rollback else 0o077)
+        try:
+            result = _run(command, "preview", **options)
+        finally:
+            os.umask(previous_mask)
         assert result["receipt_sha256"] == current["receipt_sha256"]
         assert result["phase"] == current["phase"]
         assert result["live_dispatch_authorized"] is False
