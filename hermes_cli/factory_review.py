@@ -14,7 +14,7 @@ import secrets
 from contextlib import contextmanager
 
 from hermes_cli.factory_budget import assess_budget
-from hermes_cli.factory_comparison import checked_inputs, compare_correction, digest, document, require
+from hermes_cli.factory_comparison import _worker_edit, checked_inputs, compare_correction, digest, document, require
 from hermes_cli.factory_outcome import _SHA256, _arms, _matches, verify_join, verify_local_execution, verify_outcome
 
 
@@ -49,6 +49,48 @@ def _read(path, limit=1 << 20, *, parent=None):
         data = source.read(limit + 1)
         require(len(data) == info.st_size)
     return data
+
+
+def _observed_test(args, outcome, read):
+    """Bind a captured exit to the reviewed generated pair. Never trust or echo its streams."""
+    import io
+    import tarfile
+
+    require(outcome.get("kind") == "generated_join" and len(outcome["selected_tests"]) == 1)
+    path, = outcome["selected_tests"]
+    raw = _read(args.execution, limit=65536)
+    require(digest(raw) == args.execution_sha256)
+    row = document(raw)
+    require(isinstance(row, dict) and row.keys() == {
+        "archive", "exit", "observed", "result", "state", "stderr", "test", "tree",
+    })
+    require(row["state"] == "review_required" and row["result"] == args.join_sha256
+            and row["tree"] == outcome["tree"] and type(row["exit"]) is int and 0 <= row["exit"] <= 255
+            and isinstance(row["observed"], str) and isinstance(row["stderr"], str))
+    test = _read(args.selected_test_file, limit=65536)
+    require(digest(test) == args.selected_test_sha256 == row["test"])
+
+    # Reconstruct the producer's selected source_tar in memory from the same
+    # cached bytes verified by collect(). No archive is opened or extracted.
+    files = {path: test}
+    for arm in document(read("plan"))["arms"]:
+        slot = arm["slot"]
+        worker = outcome["workers"][slot]
+        content = _worker_edit(arm, read(f"generation/{slot}/generation.stdout"))
+        require(digest(content) == worker["content_sha256"] and len(content) <= 65536)
+        files[worker["path"]] = content
+    require(len(files) == 3)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as archive:
+        for name, data in sorted(files.items()):
+            member = tarfile.TarInfo(name)
+            member.mode = 0o644
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    require(digest(buf.getvalue()) == row["archive"])
+    return dict(path=path, exit=row["exit"], verdict="pass" if row["exit"] == 0 else "fail",
+                execution_sha256=args.execution_sha256, archive_sha256=row["archive"],
+                test_sha256=row["test"], origin="operator_supplied", ci_verified=False)
 
 
 def _bind_inspections(read, outcome):
@@ -312,6 +354,11 @@ def run(args, *, now, expected_generation=None):
         info = os.fstat(fd)
         require(info.st_uid == get_effective_uid() and not info.st_mode & 0o077)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        observation = [getattr(args, k, None) for k in
+                       ("execution", "execution_sha256", "selected_test_file", "selected_test_sha256")]
+        observe = any(v is not None for v in observation)
+        if observe:
+            require(args.action == "status" and all(v is not None for v in observation))
         generated_pin = getattr(args, "generated_review_sha256", None)
         if generated_pin is not None:
             require(args.action == "status" and args.manifest_sha256 is not None)
@@ -340,6 +387,9 @@ def run(args, *, now, expected_generation=None):
             old = document(raw)
             require(_encode(old) == raw and (args.expect_sha256 is None or digest(raw) == args.expect_sha256))
         result = _transition(args, now, outcome, compare, old)
+        if observe:
+            require(result["phase"] == "review_required")
+            lineage["observed_test"] = _observed_test(args, outcome, read)
         if worker_files is not None:
             # A budget hold defers comparison. Never save it as a checked pair.
             require(result["comparison"] is not None and worker_files.keys() == {"left", "right"})
