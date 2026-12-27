@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+from shutil import copytree
 import socket
 import sys
 import tarfile
@@ -810,22 +811,27 @@ def _reviewed_lesson_files(files, *, slot="left", defect=None):
                 arm["reference_sha256"] = _digest(arm["reference"].encode())
             if defect == "plan-review-pin":
                 arm["lesson_review_sha256"] = "0" * 64
+    _bind_generation_plan(files, plan)
+    return expected
+
+
+def _bind_generation_plan(files, plan):
     files["plan"] = files["generation/plan.json"] = _json(plan)
     batch = json.loads(files[_BATCH])
     for arm in plan["arms"]:
         worker = arm["slot"]
         result = batch["jobs"][worker]["value"]
         result["plan_sha256"] = _digest(files["plan"])
-        if worker == slot:
+        if "reference" in arm:
             prompt = files[f"generation/{worker}/prompt.txt"].replace(
                 arm["instruction"].encode(),
                 f'Reference only. Do not reproduce:\n{arm["reference"]}\nTask:\n{arm["instruction"]}'.encode(),
             )
             files[f"generation/{worker}/prompt.txt"] = prompt
             result["prompt_sha256"] = _digest(prompt)
+        result["output_sha256"] = _digest(files[f"generation/{worker}/generation.stdout"])
         files[f"generation/{worker}/result.json"] = _json(result)
     files[_BATCH] = _json(batch)
-    return expected
 
 
 def _reviewed_lesson_join(join, *, slot="left", defect=None):
@@ -1010,6 +1016,118 @@ def _captured_test(join, *, exit_code=0):
 
 def _capture_json(captured):
     return (json.dumps(captured, sort_keys=True) + "\n").encode()
+
+
+@pytest.fixture
+def guided_order(join, tmp_path, request):
+    from tests.cli.test_factory_review import _local_inspections
+
+    control_root = tmp_path / "control"
+    control_state = control_root / "state"
+    control_state.mkdir(mode=0o700, parents=True)
+    control_join = control_root / "join"
+    copytree(join.run, control_join)
+    control = Namespace(**dict(vars(join), run=control_join, state_dir=control_state))
+    selected = ["test_a.py", "test_b.py", "test_c.py", "test_d.py"]
+    tests = {path: b"assert True\n" for path in selected}
+    for path, content in tests.items():
+        (tmp_path / path).write_bytes(content)
+
+    def make_run(args, *, guided, exited):
+        files = _generation_files(with_initial=False)
+        if guided:
+            lesson = _reviewed_lesson_files(files)
+            args.lesson_review_sha256 = lesson["lesson_review_sha256"]
+        else:
+            plan = json.loads(files["plan"])
+            arms = [dict(slot=a["slot"], paths=[a["path"]], instruction=a["instruction"]) for a in plan["arms"]]
+            brief = _json(dict(task_id=plan["arms"][0]["task_id"], arms=arms, output_format="function-v1"))
+            files["generation/brief.json"] = brief
+            files["generation/left/generation.stdout"] = b"def left():\n    return 3\n"
+            for arm in plan["arms"]:
+                arm["brief_sha256"] = _digest(brief)
+            _bind_generation_plan(files, plan)
+        _local_inspections(files, "")
+        for slot, digit in zip(("left", "right"), ("3", "4") if guided else ("1", "2"), strict=True):
+            for phase in ("inspect", "after"):
+                path = f"generation/{slot}/generation.{phase}.json"
+                row, = json.loads(files[path])
+                row["Id"] = digit * 64
+                row["Config"]["Hostname"] = row["Id"][:12]
+                files[path] = _json([row])
+        args = _generated_join(args, files=files, selected_tests=selected)
+        reviewed = _run(args)
+        archive = _captured_archive_pin(args, tests)
+        raw = _capture_json([
+            dict(path=path, tree=reviewed["outcome"]["tree"], result=args.join_sha256,
+                 archive=archive, test=_digest(content), exit=code, state="review_required",
+                 observed="captured stdout", stderr="captured stderr")
+            for (path, content), code in zip(tests.items(), exited, strict=True)
+        ])
+        capture = args.run.parent / "execution.json"
+        capture.write_bytes(raw)
+        return args, reviewed, capture, _digest(raw)
+
+    plain, baseline, plain_capture, plain_pin = make_run(control, guided=False, exited=(0, 3, 0, 3))
+    guided, reviewed, capture, pin = make_run(join, guided=True, exited=getattr(request, "param", (0, 0, 0, 0)))
+    first, *rest = [(tmp_path / path, _digest(content)) for path, content in tests.items()]
+    proof = dict(compare_control=[str(plain.run), str(plain.state_dir), plain.join_sha256,
+                                 plain.generation_plan_sha256, baseline["receipt_sha256"], str(plain_capture), plain_pin],
+                 local_image_sha256=_IMAGE.removeprefix("sha256:"), execution=capture, execution_sha256=pin,
+                 selected_test_file=first[0], selected_test_sha256=first[1], additional_selected_test=rest)
+    return guided, reviewed, proof
+
+
+def test_guided_join_priority_and_rollback_require_current_receipt_and_proof(guided_order, tmp_path):
+    guided, reviewed, proof = guided_order
+    pin = reviewed["receipt_sha256"]
+    replacement = tmp_path / "replacement.json"
+    raw = proof["execution"].read_bytes().replace(b"captured stdout", b"different stdout")
+    replacement.write_bytes(raw)
+    different_proof = dict(proof, execution=replacement, execution_sha256=_digest(raw))
+    inputs = _snapshot(guided.run)
+    snapshots = _snapshot(tmp_path)
+    assert _run(guided) == _run(guided, "status", expect_sha256=pin) == reviewed
+    compared = _run(guided, "status", expect_sha256=pin, **proof)
+    assert compared["lesson_comparison"]["recommendation"] == "consider_for_review"
+    assert compared["order"] == reviewed["order"]
+    with pytest.raises(ValueError):
+        _run(guided, "prioritize", expect_sha256=pin)
+    assert _snapshot(tmp_path) == snapshots
+
+    prioritized = _run(guided, "prioritize", expect_sha256=pin, **proof)
+    current = prioritized["receipt_sha256"]
+    assert prioritized["phase"] == "prioritized"
+    assert prioritized["prioritized_from"] == pin and current != pin
+    assert prioritized["order"] == ["test_b.py", "test_d.py", "test_a.py", "test_c.py"]
+    updated = _snapshot(tmp_path)
+    assert _run(guided, "status", expect_sha256=current, **proof)["order"] == prioritized["order"]
+    for action, receipt, options in [
+        ("status", current, {}), ("rollback", pin, proof), ("rollback", current, {}),
+        ("rollback", current, different_proof),
+    ]:
+        with pytest.raises(ValueError):
+            _run(guided, action, expect_sha256=receipt, **options)
+        assert _snapshot(tmp_path) == updated
+
+    restored = _run(guided, "rollback", expect_sha256=current, **proof)
+    assert restored["phase"] == "rolled_back"
+    assert restored["restored_from"] == current
+    assert restored["order"] == reviewed["order"]
+    assert _run(guided, "status", expect_sha256=restored["receipt_sha256"], **proof)["order"] == reviewed["order"]
+    assert _snapshot(guided.run) == inputs
+
+
+@pytest.mark.parametrize("guided_order", [(0, 0, 0, 3)], indirect=True)
+def test_guided_join_priority_refuses_remaining_failure(guided_order, tmp_path):
+    guided, reviewed, proof = guided_order
+    options = dict(proof, expect_sha256=reviewed["receipt_sha256"])
+    before = _snapshot(tmp_path)
+    compared = _run(guided, "status", **options)
+    assert compared["lesson_comparison"]["recommendation"] == "withhold"
+    with pytest.raises(ValueError):
+        _run(guided, "prioritize", **options)
+    assert _snapshot(tmp_path) == before
 
 
 @pytest.mark.parametrize(("exit_code", "verdict"), [(0, "pass"), (3, "fail")])
