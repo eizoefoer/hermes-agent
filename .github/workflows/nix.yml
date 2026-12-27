@@ -17,7 +17,7 @@ jobs:
   nix:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -112,6 +112,26 @@ jobs:
           fi
           exit 1
 
-      - name: Evaluate flake (macOS)
-        if: runner.os == 'macOS'
-        run: nix flake show --json > /dev/null
+  darwin-eval:
+    name: Evaluate aarch64-darwin outputs on Linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nix-setup
+      - name: Evaluate Darwin flake outputs without building
+        shell: bash
+        run: |
+          set -eo pipefail
+          nix flake show --json --system aarch64-darwin --no-write-lock-file > /dev/null
+          # Inspect Nix values directly. Determinate and upstream serialize flake show differently.
+          for attr in packages.aarch64-darwin.{default,full,messaging,tui,web,desktop,configKeys,fix-lockfiles} \
+                      devShells.aarch64-darwin.default checks.aarch64-darwin.cross-eval; do
+            echo "Checking $attr"
+            nix eval --no-write-lock-file --system aarch64-darwin --option allow-import-from-derivation false \
+              ".#.$attr" --apply 'x: assert x.type == "derivation"; true'
+          done

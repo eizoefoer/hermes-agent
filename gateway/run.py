@@ -3336,6 +3336,12 @@ class GatewayRunner:
         merge_pending_message_event(adapter._pending_messages, session_key, event)
 
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
+        # Never replay a one-shot owner request after a busy turn or restart.
+        if (getattr(self, "_private_factory_pilot", None) is not None
+                and event.source.platform == Platform.TELEGRAM
+                and event.get_command() == "factory_preview"):
+            return True
+
         # --- Authorization gate (#17775) ---
         # The cold path (_handle_message) checks _is_user_authorized before
         # creating a session.  The busy path must enforce the same check;
@@ -3351,12 +3357,6 @@ class GatewayRunner:
                 session_key,
             )
             return True  # handled (silently dropped); do not fall through
-
-        # Never replay a one-shot owner request after a busy turn or restart.
-        if (getattr(self, "_private_factory_pilot", None) is not None
-                and event.source.platform == Platform.TELEGRAM
-                and event.get_command() == "factory_preview"):
-            return True
 
         # A process-local active marker is never the queue of record. Persist
         # ordinary follow-ups before any local wait/merge so restart recovery
@@ -8347,8 +8347,12 @@ class GatewayRunner:
 
             for hook_result in hook_results:
                 if not isinstance(hook_result, dict):
+                    if preview:
+                        return None
                     continue
                 decision = str(hook_result.get("decision", "")).strip().lower()
+                if preview and not decision:
+                    return None
                 if not decision or decision == "allow":
                     continue
                 if decision == "deny":
