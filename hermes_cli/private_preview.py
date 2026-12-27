@@ -694,3 +694,102 @@ def serve_planned_build(
         expect_sha256=hold_pin, previous_quota=quota, quota=fresh, quota_sha256=fresh_pin,
         _claim_open=lambda: time_left() > 0,
     )
+
+
+def serve_planned_join(
+    directory, state, *, gateway_pid: int, brief: bytes, plan: bytes, plan_sha256: str,
+    units: tuple[str, str], expected_tree: str, context_sha256: str, factory,
+    timeout: int = 300, quota: bytes | None = None, quota_sha256: str | None = None,
+    recovery: Future[tuple[bytes, str]] | None = None,
+):
+    """Offer two approved commits, join once and retain their private review.
+
+    The trusted foreground operator binds factory(*args, data=bytes) to its
+    isolated offline profile and fixed source repository. It returns stdout
+    bytes or raises on failure. No commands, paths or code come from Telegram.
+    The operator supplies the exact left/right commits and expected tree.
+
+    Return False for a duplicate, None for a capacity hold, or the persisted
+    review. A gateway acknowledgement means reservation only. Even a failed
+    worker consumes it. No candidate or selected test is executed here.
+    """
+    from types import SimpleNamespace
+    from hermes_cli import factory_review
+    from hermes_cli.factory_comparison import digest, document, require
+    from hermes_cli.factory_outcome import _GIT_ID, _SHA256, _arms, _join_path, _join_tests, _matches
+
+    brief_pin = _validate_planned_build(brief, plan, plan_sha256, factory)
+    planned = document(plan)
+    # Generated-output repair is outside the two-commit receipt contract.
+    # Reject incompatible inputs before offering a one-use reservation.
+    require("output_repair" not in planned["budget"])
+    arms = _arms(planned)
+    assignments = {name: [arm["path"]] for name, arm in arms.items()}
+    left, right = arms["left"]["path"], arms["right"]["path"]
+    require(all(map(_join_path, (left, right))) and "context.json" not in (left, right))
+    require(not left.startswith(right + "/") and not right.startswith(left + "/"))
+    first = arms["left"]
+    require(type(units) is tuple and len(units) == 2 and units[0] != units[1])
+    require(all(_matches(_GIT_ID, oid) for oid in (*units, expected_tree)))
+    require(first["base"] not in units and _matches(_SHA256, context_sha256))
+    slot = Path(state) / brief_pin
+    run = slot / "join"
+    review = slot / "review"
+    context = ("--base", first["base"], "--context-path", "context.json",
+               "--context-sha256", context_sha256, "--brief-sha256", brief_pin)
+    pinned = (*context, "--preview-sha256", first["preview_sha256"])
+
+    def check_inputs():
+        raw = factory("check-context", *context, data=brief)
+        require(digest(raw) == first["preview_sha256"])
+        impact = document(raw)
+        require(_matches(_SHA256, impact["context_files_sha256"]))
+        _join_tests(impact["review_plan"], {left, right})
+        require(factory("check-context", *pinned, "--worker-plan", data=brief) == plan)
+        return impact
+
+    # Refuse drift both before advertising the offer and after the wait.
+    check_inputs()
+    verdict = None
+
+    def join(received):
+        nonlocal verdict
+        require(received == brief)
+        impact = check_inputs()
+        options = (*pinned, "--units", *units, "--expect-tree", expected_tree,
+                   "--context-files-sha256", impact["context_files_sha256"], "--run", run)
+        prepared = document(factory("build-join", *options, "--prepare-only", data=brief))
+        checkpoint = prepared["checkpoint_sha256"]
+        require(prepared["state"] == "awaiting_join" and prepared["live_dispatch_authorized"] is False
+                and _matches(_SHA256, checkpoint))
+        result = document(factory("build-join", *options, "--resume-sha256", checkpoint, data=brief))
+        raw = factory_review._read(run / "result.json")
+        require(factory_review._encode(result) == factory_review._encode(document(raw)))
+        require(result["checkpoint_sha256"] == checkpoint and result["tree"] == expected_tree)
+        require(result["units"] == list(units) and result["context_files_sha256"] == impact["context_files_sha256"])
+        require(all(result[key] == first[key] for key in ("task_id", "base", "brief_sha256", "preview_sha256")))
+        require(result["assignments"] == assignments)
+        require(factory_review._encode(result["review_plan"]) == factory_review._encode(impact["review_plan"]))
+        retained = document(factory_review._read(run / "plan.json"))
+        require(retained["run"] == str(run) and retained["context_path"] == "context.json"
+                and retained["context_sha256"] == context_sha256)
+        result_pin = digest(raw)
+        patch = factory("read-join", "--run", run, "--result-sha256", result_pin, data=b"")
+        require(digest(patch) == result["patch_sha256"])
+
+        # Use the same receipt lock, full worker/patch verifier and readback
+        # as 'hermes factory review'. Never accept stdout as a verdict.
+        review.mkdir(mode=0o700)
+        args = SimpleNamespace(action="review", run=run, state_dir=review, join_sha256=result_pin,
+                               manifest_sha256=None, expect_sha256=None, quota=None, quota_sha256=None,
+                               previous_quota=None)
+        verdict = factory_review.run(args, now=_budget_now())
+
+    accepted = serve_planned_build(
+        directory, state, gateway_pid=gateway_pid, brief=brief, plan=plan, plan_sha256=plan_sha256,
+        build=join, timeout=timeout, quota=quota, quota_sha256=quota_sha256, recovery=recovery,
+    )
+    if accepted:
+        require(verdict is not None)
+        return verdict
+    return accepted
