@@ -14867,10 +14867,14 @@ Examples:
     )
     factory_parser.add_argument("action", choices=["review", "status", "resume", "prioritize", "rollback"],
                                 help="Review once, inspect, resume a budget hold, or change/restore review order")
-    factory_parser.add_argument("--run", required=True, type=Path, help="Read-only corrected run or original two-commit join directory")
+    factory_parser.add_argument("--run", required=True, type=Path, help="Read-only correction, commit join or generated run directory")
     evidence = factory_parser.add_mutually_exclusive_group(required=True)
     evidence.add_argument("--manifest-sha256", help="Independent pin of a correction's verified-inputs.sha256")
     evidence.add_argument("--join-sha256", help="Independent pin of an offline join's result.json (review/status/resume)")
+    factory_parser.add_argument(
+        "--generation-plan-sha256",
+        help="For a generated pair, pin RUN/plan and use --join-sha256 for RUN/join/result.json",
+    )
     factory_parser.add_argument("--state-dir", required=True, type=Path, help="Separate existing private directory (0700)")
     factory_parser.add_argument("--expect-sha256", help="Last returned receipt_sha256 (required after review)")
     factory_parser.add_argument("--quota", type=Path, help="Optional paired Plus receipt for a budget-gated handoff")
@@ -14883,7 +14887,7 @@ Examples:
         "--require-worker-files", action="store_true",
         help="Require both original files to match their worker outputs (function-v1 correction review/status)",
     )
-    factory_parser.add_argument("--local-image-sha256", help="Match both original CPU workers to an independently verified image digest (hex, corrected-run status only)")
+    factory_parser.add_argument("--local-image-sha256", help="Match both original CPU workers to an independently verified image digest (hex, correction or generated run status)")
     factory_parser.set_defaults(func=cmd_factory)
 
     # =========================================================================
