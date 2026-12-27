@@ -275,7 +275,7 @@ def run_connected_preview(state, *, owner_id, reviewer):
         return outcome
 
 
-def _publish_budget_slot(parent, brief_pin, plan_pin, budget, now):
+def _publish_budget_slot(parent, brief_pin, plan_pin, budget, now, *, admission_left):
     """Install a complete reservation or leave the brief key untouched."""
     import ctypes
     from contextlib import suppress
@@ -297,6 +297,9 @@ def _publish_budget_slot(parent, brief_pin, plan_pin, budget, now):
             record = _capacity_record(slot, brief_pin, plan_pin, budget, now)
             encoded = _encode(record)
             _save(slot, Path("capacity.json"), None, encoded)
+            # Flushing the staged receipt may outlast the owner offer.
+            if admission_left is not None:
+                admission_left()
             if rename(parent, os.fsencode(temporary), parent, brief_pin.encode("ascii"), 1):  # RENAME_NOREPLACE
                 error = ctypes.get_errno()
                 if error == errno.EEXIST:
@@ -316,7 +319,7 @@ def _publish_budget_slot(parent, brief_pin, plan_pin, budget, now):
                     os.rmdir(temporary, dir_fd=parent)
 
 
-def _reserve_planned_build(state, brief_pin, *, plan_pin, budget, now):
+def _reserve_planned_build(state, brief_pin, *, plan_pin, budget, now, admission_left):
     state = Path(state)
     if not state.is_absolute() or state.resolve(strict=True) != state:
         raise ValueError("private delivery root required")
@@ -327,8 +330,12 @@ def _reserve_planned_build(state, brief_pin, *, plan_pin, budget, now):
             raise ValueError("private delivery root required")
         receipt_pin = None
         if budget is not None:
-            accepted, receipt_pin = _publish_budget_slot(fd, brief_pin, plan_pin, budget, now)
+            accepted, receipt_pin = _publish_budget_slot(
+                fd, brief_pin, plan_pin, budget, now, admission_left=admission_left,
+            )
         else:
+            if admission_left is not None:
+                admission_left()
             try:
                 os.mkdir(brief_pin, mode=0o700, dir_fd=fd)
                 accepted = True
@@ -424,7 +431,9 @@ def _capacity_record(slot, brief_pin, plan_pin, budget, now):
     )
 
 
-def _commit_planned_build(peer, state, brief, brief_pin, pin, build, quota, quota_sha256):
+def _commit_planned_build(
+    peer, state, brief, brief_pin, pin, build, quota, quota_sha256, *, admission_left=None,
+):
     import socket
 
     # Reassess at the actual handoff. Evidence may have expired while waiting
@@ -433,6 +442,7 @@ def _commit_planned_build(peer, state, brief, brief_pin, pin, build, quota, quot
     budget = _build_budget(quota, quota_sha256, now)
     accepted, receipt_pin = _reserve_planned_build(
         state, brief_pin, plan_pin=pin.decode("ascii"), budget=budget, now=now,
+        admission_left=admission_left,
     )
     status = b"accepted" if accepted else b"reserved"
     if accepted and budget is not None and budget["decision"] == "hold":
@@ -666,6 +676,7 @@ def serve_planned_build(
             withdraw.close()
             accepted, hold_pin = _commit_planned_build(
                 peer, state, brief, brief_pin, pin, build, quota, quota_sha256,
+                admission_left=admission_left,
             )
 
     if accepted is not None or recovery is None:
