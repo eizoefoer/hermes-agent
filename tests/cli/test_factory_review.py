@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from hermes_cli import factory_review
+from hermes_cli import factory_review, private_preview
 from tests.cli.test_factory_budget import NOW, receipt
 from tests.cli.test_factory_join import _generated_join, _snapshot, join
 from tests.cli.test_factory_outcome import _BATCH, _IMAGE, _INITIAL, _digest, _encode, _fixture
@@ -796,3 +796,93 @@ def test_without_effective_uid_refuses_before_writing(command, monkeypatch):
         with pytest.raises(ValueError, match="POSIX"):
             _run(command)
     assert not list(command.state_dir.iterdir())
+
+
+@pytest.fixture
+def correction_claim_case(command, tmp_path, request):
+    manifest = command.run / "verified-inputs.sha256"
+    entries = dict(line.split("  ", 1)[::-1] for line in manifest.read_text().splitlines())
+    for name, data in {"index.html": _PREVIEW_PAGE, "render.exit": b"0\n",
+                       "browser.exit": b"0\n", "browser.log": _BROWSER_LOG}.items():
+        (command.run / name).write_bytes(data)
+        entries[name] = _digest(data)
+    manifest.write_bytes("".join(f"{pin}  {name}\n" for name, pin in sorted(entries.items())).encode())
+    command.manifest_sha256 = _digest(manifest.read_bytes())
+    plan = (command.run / "plan").read_bytes()
+    plan_path = tmp_path / "worker-plan.json"
+    plan_path.write_bytes(plan)
+    plan_path.chmod(0o600)
+    brief = json.loads(plan)["arms"][0]["brief_sha256"]
+    admission_root = tmp_path / "admission"
+    admission_root.mkdir(mode=0o700)
+    quota = _encode(receipt(account_id="synthetic-plus-account"))
+    budget = private_preview._build_budget(quota, _digest(quota), NOW)
+    accepted, claim_pin = private_preview._reserve_planned_build(
+        admission_root, brief, plan_pin=_digest(plan), budget=budget, now=NOW, admission_left=None,
+    )
+    assert accepted
+    claim = admission_root / brief / "capacity.json"
+    options = dict(worker_plan=plan_path, build_claim=claim, build_claim_sha256=claim_pin)
+    args = Namespace(**dict(vars(command), action="review", **_generated_options(command)))
+    admission = None if getattr(request, "param", "admitted") == "unclaimed" else (claim, claim_pin, plan)
+    first = factory_review.run(args, now=NOW, admission=admission)
+    corrected = _run(command)
+    pins = dict(expect_sha256=corrected["receipt_sha256"], generated_review_sha256=first["receipt_sha256"])
+    private = tmp_path / "owner-inputs"
+    private.mkdir(mode=0o700)
+    feedback = private / "feedback.json"
+    feedback.write_bytes(_encode(dict(brief_sha256=brief, request="Please change the example.",
+                                      state="review_required", live_dispatch_authorized=False)))
+    feedback.chmod(0o600)
+    instructions = private / "instructions.json"
+    instructions.write_bytes(_encode(dict(feedback_sha256=_digest(feedback.read_bytes()),
+                                          left="Write one function left that returns 2.",
+                                          right="Write one function right that returns 3.")))
+    instructions.chmod(0o600)
+    alternate_root = tmp_path / "alternate-admission"
+    alternate_root.mkdir(mode=0o700)
+    accepted, alternate_pin = private_preview._reserve_planned_build(
+        alternate_root, brief, plan_pin=_digest(plan), budget=budget, now=NOW, admission_left=None,
+    )
+    assert accepted
+    alternate = dict(options, build_claim=alternate_root / brief / "capacity.json",
+                     build_claim_sha256=alternate_pin)
+    return first, pins, options, alternate, dict(feedback=feedback, instructions=instructions)
+
+
+def _correction_claim_action(command, action, pins, claim, follow_up):
+    options = dict(pins, **claim)
+    if action != "status":
+        options.update(local_image_sha256=_IMAGE.removeprefix("sha256:"), page_sha256=_PREVIEW_SHA256)
+    if action == "follow-up":
+        options.update(follow_up)
+    return _run(command, action, **options)
+
+
+@pytest.mark.parametrize("command", ["continuity"], indirect=True)
+@pytest.mark.parametrize("action", ["status", "preview", "follow-up"])
+def test_correction_claim_is_attached_to_generated_review(command, correction_claim_case, action):
+    first, pins, claim, alternate, follow_up = correction_claim_case
+    if action == "follow-up":
+        _correction_claim_action(command, "preview", pins, claim, follow_up)
+    result = _correction_claim_action(command, action, pins, claim, follow_up)
+    assert result["generated_review"]["build_lineage"] == first["build_lineage"]
+    assert "build_lineage" not in result
+
+
+@pytest.mark.parametrize("command", ["continuity"], indirect=True)
+@pytest.mark.parametrize("correction_claim_case", ["admitted", "unclaimed"], indirect=True)
+@pytest.mark.parametrize("action", ["status", "preview", "follow-up"])
+def test_correction_claim_refuses_missing_changed_or_late_claim_without_writes(
+    command, correction_claim_case, action,
+):
+    first, pins, claim, alternate, follow_up = correction_claim_case
+    if action == "follow-up":
+        # The unclaimed original can stage a page without claim arguments.
+        _correction_claim_action(command, "preview", pins, claim if "build_lineage" in first else {}, follow_up)
+    bad_claims = [{}, alternate] if "build_lineage" in first else [claim]
+    for bad in bad_claims:
+        before = _snapshot(command.state_dir)
+        with pytest.raises(ValueError):
+            _correction_claim_action(command, action, pins, bad, follow_up)
+        assert _snapshot(command.state_dir) == before
