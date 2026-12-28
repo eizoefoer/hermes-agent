@@ -433,20 +433,34 @@ def _capacity_record(slot, brief_pin, plan_pin, budget, now):
 
 def _commit_planned_build(
     peer, state, brief, brief_pin, pin, build, quota, quota_sha256, *, admission_left=None,
-    join_hold=None,
+    join_hold=None, pro100=None,
 ):
     import socket
 
     # Reassess at the actual handoff. Evidence may have expired while waiting
     # for the owner. A duplicate cannot opt out of an existing reservation.
-    now = _budget_now()
-    budget = _build_budget(quota, quota_sha256, now)
-    if join_hold is not None and budget["decision"] == "hold":
-        budget["join_inputs_sha256"] = join_hold[0]
-    accepted, receipt_pin = _reserve_planned_build(
-        state, brief_pin, plan_pin=pin.decode("ascii"), budget=budget, now=now,
-        admission_left=admission_left,
-    )
+    from contextlib import ExitStack
+
+    with ExitStack() as locks:
+        if pro100 is None:
+            now = _budget_now()
+            budget = _build_budget(quota, quota_sha256, now)
+            check = admission_left
+        else:
+            budget, now, current = locks.enter_context(pro100.reserve(state, brief_pin, _budget_now))
+
+            def check():
+                if admission_left is not None:
+                    admission_left()
+                if not current():
+                    raise ValueError("local quota read expired")
+
+        if join_hold is not None and budget["decision"] == "hold":
+            budget["join_inputs_sha256"] = join_hold[0]
+        accepted, receipt_pin = _reserve_planned_build(
+            state, brief_pin, plan_pin=pin.decode("ascii"), budget=budget, now=now,
+            admission_left=check,
+        )
     status = b"accepted" if accepted else b"reserved"
     if accepted and budget is not None and budget["decision"] == "hold":
         accepted = None
@@ -473,7 +487,7 @@ def _commit_planned_build(
 def resume_planned_build(
     state, *, brief: bytes, plan: bytes, plan_sha256: str, build, expect_sha256: str,
     previous_quota: bytes, quota: bytes, quota_sha256: str, _claim_open=None,
-    _join_inputs_sha256=None,
+    _join_inputs_sha256=None, _pro100=None,
 ):
     """Continue a held offline reservation once. No new Telegram request.
 
@@ -489,11 +503,16 @@ def resume_planned_build(
     brief_pin = _validate_planned_build(brief, plan, plan_sha256, build)
     root = Path(state)
     require(root.is_absolute() and root.resolve(strict=True) == root)
-    require(type(quota) is bytes and 0 < len(quota) <= 65536)
-    require(type(previous_quota) is bytes and 0 < len(previous_quota) <= 65536)
+    if _pro100 is None:
+        require(type(quota) is bytes and 0 < len(quota) <= 65536)
+        require(type(previous_quota) is bytes and 0 < len(previous_quota) <= 65536)
+    else:
+        require(quota is previous_quota is quota_sha256 is _claim_open is None and _join_inputs_sha256 is not None)
     uid = getattr(os, "geteuid", None)
     require(uid is not None)
-    with _directory(root) as parent, _directory(Path(brief_pin), parent=parent) as slot:
+    from contextlib import ExitStack
+
+    with ExitStack() as locks, _directory(root) as parent, _directory(Path(brief_pin), parent=parent) as slot:
         for fd in (parent, slot):
             info = os.fstat(fd)
             require(info.st_uid == uid() and not info.st_mode & 0o077)
@@ -506,19 +525,28 @@ def resume_planned_build(
         require(isinstance(saved, dict) and saved.get("phase") == "waiting_for_capacity")
         require(isinstance(saved.get("assessed_at"), str))
         then = datetime.fromisoformat(saved["assessed_at"])
-        original = _build_budget(previous_quota, digest(previous_quota), then)
-        if _join_inputs_sha256 is not None:
-            original["join_inputs_sha256"] = _join_inputs_sha256
-        require(raw == _encode(_capacity_record(slot, brief_pin, plan_sha256, original, then)))
-        now = _budget_now()
-        decision = assess_budget(
-            quota, expected_sha256=quota_sha256, now=now, require_account=True,
-            previous=previous_quota, previous_sha256=original["receipt_sha256"],
-        )
-        require(decision["decision"] == "recovered" and then < now)
-        if _join_inputs_sha256 is not None:
-            decision["join_inputs_sha256"] = _join_inputs_sha256
-        resumed = _capacity_record(slot, brief_pin, plan_sha256, dict(decision, receipt_sha256=quota_sha256), now)
+        if _pro100 is not None:
+            original = saved["budget"]
+            require(original["decision"] == "hold" and original["join_inputs_sha256"] == _join_inputs_sha256)
+            require(raw == _encode(_capacity_record(slot, brief_pin, plan_sha256, original, then)))
+            decision, now, _claim_open = locks.enter_context(
+                _pro100.reserve(root, brief_pin, _budget_now, held=saved)
+            )
+            resumed = _capacity_record(slot, brief_pin, plan_sha256, decision, now)
+        else:
+            original = _build_budget(previous_quota, digest(previous_quota), then)
+            if _join_inputs_sha256 is not None:
+                original["join_inputs_sha256"] = _join_inputs_sha256
+            require(raw == _encode(_capacity_record(slot, brief_pin, plan_sha256, original, then)))
+            now = _budget_now()
+            decision = assess_budget(
+                quota, expected_sha256=quota_sha256, now=now, require_account=True,
+                previous=previous_quota, previous_sha256=original["receipt_sha256"],
+            )
+            require(decision["decision"] == "recovered" and then < now)
+            if _join_inputs_sha256 is not None:
+                decision["join_inputs_sha256"] = _join_inputs_sha256
+            resumed = _capacity_record(slot, brief_pin, plan_sha256, dict(decision, receipt_sha256=quota_sha256), now)
         resumed["resumed_from"] = expect_sha256
         # Recheck after flushing, immediately before publishing the claim.
         # Once published, expiry must not suppress the callback.
@@ -566,7 +594,7 @@ def serve_planned_build(
     directory, state, *, gateway_pid: int, brief: bytes, plan: bytes, plan_sha256: str,
     build, timeout: int = 300, quota: bytes | None = None, quota_sha256: str | None = None,
     recovery: Future[tuple[bytes, str]] | None = None,
-    _join_hold=None,
+    _join_hold=None, _pro100=None,
 ):
     """Offer one foreground admission to the operator-verified local gateway PID.
 
@@ -599,7 +627,12 @@ def serve_planned_build(
             or not hasattr(os, "O_PATH") or not hasattr(os, "O_TMPFILE")):
         raise OSError("private build admission requires Linux local peer credentials and file handles")
     brief_pin = _validate_planned_build(brief, plan, plan_sha256, build)
-    _build_budget(quota, quota_sha256, _budget_now())
+    if _pro100 is None:
+        _build_budget(quota, quota_sha256, _budget_now())
+    else:
+        if _join_hold is None or not (quota is quota_sha256 is recovery is None):
+            raise ValueError("expected an offline Pro 100 join")
+        _pro100.observe(_budget_now)
     directory = Path(directory)
     if not directory.is_absolute() or directory.resolve(strict=True) != directory:
         raise ValueError("private offer directory required")
@@ -696,7 +729,7 @@ def serve_planned_build(
             withdraw.close()
             accepted, hold_pin = _commit_planned_build(
                 peer, state, brief, brief_pin, pin, build, quota, quota_sha256,
-                admission_left=admission_left, join_hold=_join_hold,
+                admission_left=admission_left, join_hold=_join_hold, pro100=_pro100,
             )
 
     if accepted is not None or recovery is None:
@@ -754,7 +787,7 @@ def serve_planned_join(
     local_image_sha256: str | None = None, inspect_local=None, lesson_review_sha256: str | None = None,
     timeout: int = 300, quota: bytes | None = None, quota_sha256: str | None = None,
     recovery: Future[tuple[bytes, str]] | None = None,
-    on_hold=None,
+    on_hold=None, pro100=None,
 ):
     """Offer one approved pair, join once and retain its private review.
 
@@ -768,7 +801,8 @@ def serve_planned_join(
     returning that profile's LOCAL_IMAGE and tree_entries(root, base, paths).
     To include one direct reviewed lesson, also supply its independent
     review digest. This is an operator input, never a gateway argument.
-    No automatic model fallback.
+    The optional pro100 binding is only for the verified network-disabled
+    local pair. It reads the account at offer and claim. No hosted fallback.
 
     Return False for a duplicate, None for a capacity hold, or the persisted
     review. For a budgeted join, retain the worker plan and capacity
@@ -780,14 +814,17 @@ def serve_planned_join(
     on_hold(pin). Save that independent digest with the operator's trusted
     inputs. Only a new hold invokes it. No approval comes from the digest.
     """
-    if on_hold is not None and (not callable(on_hold) or quota is None or recovery is not None):
+    if pro100 is not None:
+        pro100.validate_route(state, local_image_sha256, units, quota, quota_sha256, recovery)
+    if on_hold is not None and (not callable(on_hold) or (quota is None and pro100 is None) or recovery is not None):
         raise ValueError("expected a budgeted offer and one recovery mode")
 
     def offer(build, binding):
         return serve_planned_build(
             directory, state, gateway_pid=gateway_pid, brief=brief, plan=plan, plan_sha256=plan_sha256,
             build=build, timeout=timeout, quota=quota, quota_sha256=quota_sha256, recovery=recovery,
-            _join_hold=(binding, on_hold) if quota is not None else None,
+            _join_hold=(binding, on_hold) if quota is not None or pro100 is not None else None,
+            _pro100=pro100,
         )
 
     return _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context_sha256,
@@ -797,7 +834,8 @@ def serve_planned_join(
 def resume_planned_join(
     state, *, brief: bytes, plan: bytes, plan_sha256: str,
     units: tuple[str, str] | None, expected_tree: str | None, context_sha256: str, factory,
-    expect_sha256: str, previous_quota: bytes, quota: bytes, quota_sha256: str,
+    expect_sha256: str, previous_quota: bytes | None = None, quota: bytes | None = None,
+    quota_sha256: str | None = None, pro100=None,
     local_image_sha256: str | None = None, inspect_local=None, lesson_review_sha256: str | None = None,
 ):
     """Resume one pre-dispatch join hold without another gateway request.
@@ -805,13 +843,17 @@ def resume_planned_join(
     The operator must again authorize the trusted offline profile and supply
     the original inputs (including the same independent review pin for a
     guided worker), the on_hold pin and the two quota observations.
-    The claim is spent before dispatch, even if a subsequent worker fails.
+    With pro100, supply the original local binding instead of serialized
+    quota inputs. The claim is spent even if a subsequent worker fails.
     """
+    if pro100 is not None:
+        pro100.validate_route(state, local_image_sha256, units, quota, quota_sha256, previous_quota)
+
     def resume(build, binding):
         return resume_planned_build(
             state, brief=brief, plan=plan, plan_sha256=plan_sha256, build=build,
             expect_sha256=expect_sha256, previous_quota=previous_quota, quota=quota,
-            quota_sha256=quota_sha256, _join_inputs_sha256=binding,
+            quota_sha256=quota_sha256, _join_inputs_sha256=binding, _pro100=pro100,
         )
 
     return _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context_sha256,
