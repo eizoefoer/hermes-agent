@@ -179,7 +179,7 @@ def test_rejects_one_container_as_evidence_for_both_workers():
         _verify(files)
 
 
-def _retention_evidence(outputs, *, guided_slot=None):
+def _retention_evidence(outputs, *, guided_slot=None, reverse=False):
     from tests.cli.test_factory_join import _bind_generation_plan, _reviewed_lesson_files
     from tests.cli.test_factory_review import _local_inspections
 
@@ -195,7 +195,7 @@ def _retention_evidence(outputs, *, guided_slot=None):
         brief = _encode(dict(
             task_id=plan["arms"][0]["task_id"], output_format="function-v1",
             arms=[dict(slot=arm["slot"], paths=[arm["path"]], instruction=arm["instruction"])
-                  for arm in plan["arms"]],
+                  for arm in (reversed(plan["arms"]) if reverse else plan["arms"])],
         ))
         files["generation/brief.json"] = brief
         for arm in plan["arms"]:
@@ -222,7 +222,7 @@ def _retain(files, **pin_overrides):
 def test_retain_function_output_returns_the_exact_append(retained, rejected, bad_output, reason):
     function = b"def answer():\n    return 42\n"
     valid_output = b"```python\n" + function + b"```\n [end of text]\n\n\n"
-    files, _ = _retention_evidence({retained: valid_output, rejected: bad_output})
+    files, _ = _retention_evidence({retained: valid_output, rejected: bad_output}, reverse=retained == "right")
     before = files.copy()
 
     metadata, data = _retain(files)
@@ -273,3 +273,9 @@ def test_retain_function_output_rejects_a_wrong_image_pin():
     files, _ = _retention_evidence({"right": b"pass\n"})
     with pytest.raises(ValueError):
         _retain(files, image_sha256="0" * 64)
+
+
+def test_retain_function_output_does_not_classify_unreadable_bytes_as_bad_python():
+    files, _ = _retention_evidence({"right": b"\xff"})
+    with pytest.raises(UnicodeDecodeError):
+        _retain(files)

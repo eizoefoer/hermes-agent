@@ -279,7 +279,10 @@ def retain_function_output(read, *, plan_sha256, batch_sha256, image_sha256, les
         require(all("reference" not in arm and "lesson_review_sha256" not in arm for arm in arms.values()))
         assignments = [dict(slot=slot, paths=[arms[slot]["path"]], instruction=arms[slot]["instruction"])
                        for slot in ("left", "right")]
-        require(document(brief) == dict(task_id=outcome["task_id"], output_format="function-v1", arms=assignments))
+        # The producer accepts either assignment order and emits a canonical plan.
+        original = document(brief)
+        require(any(original == dict(task_id=outcome["task_id"], output_format="function-v1", arms=order)
+                    for order in (assignments, assignments[::-1])))
 
     _bind_inspections(snapshot, outcome)
     verify_local_execution(snapshot, outcome, image_sha256)
