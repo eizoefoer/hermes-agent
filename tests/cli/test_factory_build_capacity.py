@@ -6,6 +6,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from hashlib import sha256
+from select import select
 from shutil import copy2
 from threading import Barrier, Event
 from unittest.mock import Mock
@@ -39,6 +40,24 @@ def _deliver(state, *, plan_sha256, **kwargs):
         )
         with client.makefile("rb") as incoming:
             return result, incoming.read()
+
+
+def _commit_join(peer, state, inputs, on_hold, *, five_hour):
+    quota, quota_sha256 = pinned(receipt(account_id=ACCOUNT, five_hour=five_hour))
+    return private_preview._commit_planned_build(
+        peer, state, inputs["brief"], sha256(inputs["brief"]).hexdigest(),
+        inputs["plan_sha256"].encode("ascii"), inputs["build"], quota, quota_sha256,
+        join_hold=("1" * 64, on_hold),
+    )
+
+
+def _assert_join_duplicate(state, inputs, on_hold, *, five_hour):
+    client, peer = socket.socketpair()
+    with client, peer:
+        client.settimeout(5)
+        assert _commit_join(peer, state, inputs, on_hold, five_hour=five_hour)[0] is False
+        with client.makefile("rb") as incoming:
+            assert incoming.read() == f"reserved {inputs['plan_sha256']}\n".encode("ascii")
 
 
 @pytest.fixture
@@ -94,6 +113,67 @@ def test_ready_capacity_allows_one_normal_build(build_inputs):
     )
     assert _deliver(state, **inputs) == (False, f"reserved {inputs['plan_sha256']}\n".encode("ascii"))
     inputs["build"].assert_called_once_with(inputs["brief"])
+
+
+@pytest.mark.parametrize("retention_fails", [False, True], ids=["retained", "retention-fails"])
+def test_join_hold_ack_requires_retained_publication_pin(build_inputs, retention_fails):
+    state, inputs = build_inputs
+    capacity = state / sha256(inputs["brief"]).hexdigest() / "capacity.json"
+    client, peer = socket.socketpair()
+    retained = []
+
+    def retain(pin):
+        record = capacity.read_bytes()
+        assert json.loads(record)["phase"] == "waiting_for_capacity"
+        assert pin == sha256(record).hexdigest()
+        assert not select([client], [], [], 0)[0], "reply available before pin retention"
+        if retention_fails:
+            raise OSError("synthetic pin retention failure")
+        retained.append(pin)
+
+    on_hold = Mock(side_effect=retain)
+    with client:
+        client.settimeout(5)
+        with peer:
+            if retention_fails:
+                with pytest.raises(OSError, match="synthetic pin retention failure"):
+                    _commit_join(peer, state, inputs, on_hold, five_hour=80)
+                expected = b""
+            else:
+                assert _commit_join(peer, state, inputs, on_hold, five_hour=80)[0] is None
+                expected = f"held {inputs['plan_sha256']}\n".encode("ascii")
+        with client.makefile("rb") as incoming:
+            assert incoming.read() == expected
+
+    original = capacity.read_bytes()
+    _assert_join_duplicate(state, inputs, on_hold, five_hour=80)
+    assert capacity.read_bytes() == original
+    pin = sha256(original).hexdigest()
+    on_hold.assert_called_once_with(pin)
+    assert retained == ([] if retention_fails else [pin])
+    inputs["build"].assert_not_called()
+
+
+@pytest.mark.parametrize("five_hour", [80, 20], ids=["held", "ready"])
+def test_join_hold_ack_lost_reply_keeps_commit(build_inputs, five_hour):
+    state, inputs = build_inputs
+    capacity = state / sha256(inputs["brief"]).hexdigest() / "capacity.json"
+    on_hold = Mock()
+    client, peer = socket.socketpair()
+    client.close()
+    with peer, pytest.raises(BrokenPipeError):
+        _commit_join(peer, state, inputs, on_hold, five_hour=five_hour)
+
+    original = capacity.read_bytes()
+    pin = sha256(original).hexdigest()
+    _assert_join_duplicate(state, inputs, on_hold, five_hour=five_hour)
+    assert capacity.read_bytes() == original
+    if five_hour == 80:
+        on_hold.assert_called_once_with(pin)
+        inputs["build"].assert_not_called()
+    else:
+        on_hold.assert_not_called()
+        inputs["build"].assert_called_once_with(inputs["brief"], claim=("capacity.json", pin))
 
 
 def test_interruption_after_publish_preserves_held_receipt(build_inputs, monkeypatch):
