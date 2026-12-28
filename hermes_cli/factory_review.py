@@ -397,7 +397,9 @@ def _build_lineage(args, read, outcome, admission):
         require(isinstance(row["reservation"], list))
         device, inode = row["reservation"]
         require(type(device) is int and device >= 0 and type(inode) is int and inode > 0)
-        if admission is not None:
+        # Historical status accepts copied evidence. A bundle order change
+        # must protect the original reservation, never a relocated claim.
+        if admission is not None or getattr(args, "reviewed_comparison_sha256", None) is not None:
             info = os.fstat(directory)
             require((device, inode) == (info.st_dev, info.st_ino))
         budget = row["budget"]
@@ -790,8 +792,12 @@ def run(args, *, now, expected_generation=None, admission=None):
         if bundle is not None:
             # Never change a control, a retained export or the original review
             # under an admitted build. Use a private copy for the review order.
+            # Even an unbudgeted owner slot stores its original receipt at
+            # <brief digest>/review. The supplied run may itself be a copy.
+            require(not (target.name == "review" and _matches(_SHA256, target.parent.name)))
             protected.append(baseline.state_dir)
             for item in (args, baseline):
+                require(target != item.run.resolve(strict=True).parent / "review")
                 protected.append(Path(item.test_evidence[0]))
                 if getattr(item, "build_claim", None) is not None:
                     protected.append(Path(item.build_claim).parent)
@@ -886,6 +892,8 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             require(args.expect_sha256 is None)
             raw = old = None
         else:
+            if getattr(args, "reviewed_comparison_sha256", None) is not None and paired is not None:
+                require(os.stat(name, dir_fd=fd, follow_symlinks=False).st_nlink == 1)
             old = document(raw)
             require(_encode(old) == raw and (args.expect_sha256 is None or digest(raw) == args.expect_sha256))
         if admission is not None:
@@ -943,7 +951,8 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
                 # Bind the operator's choice to both initial reviews and the
                 # exact captures. The original receipt stays stable on rollback.
                 initial = result.get("prioritized_from") or digest(_encode(result))
-                order_pin = digest(_encode([delta, initial, observed]))
+                claims = [plain.get("build_lineage"), lineage.get("build_lineage")]
+                order_pin = digest(_encode([delta, initial, observed, claims]))
                 if action != "status":
                     require(args.reviewed_comparison_sha256 == order_pin)
                 delta["comparison_sha256"] = order_pin
