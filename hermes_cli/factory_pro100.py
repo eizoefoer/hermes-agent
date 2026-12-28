@@ -49,6 +49,13 @@ def _decision(account, image, window, now, *, resumed=False):
     return dict(row, receipt_sha256=digest(_encode(row)))
 
 
+def _next_week(prior, current, now):
+    # Reset timestamps are integer seconds. Do not let near-boundary jitter
+    # look like a new week, even after crossing the original timestamp.
+    old = prior["next_reset_at"]
+    require(now.timestamp() >= old and current["next_reset_at"] - old >= _MINUTES * 60 - 1)
+
+
 def check_record(row, held=None):
     """Reconstruct the local reservation, including the original hold on transfer."""
     from hermes_cli.factory_review import _encode
@@ -66,8 +73,8 @@ def check_record(row, held=None):
         old = held["budget"]
         require(old["decision"] == "hold" and old["account_sha256"] == expected["account_sha256"]
                 and old["local_image_sha256"] == expected["local_image_sha256"]
-                and old["next_reset_at"] <= now.timestamp() < expected["next_reset_at"]
                 and old["join_inputs_sha256"] == budget["join_inputs_sha256"])
+        _next_week(old, expected, now)
     if held is not None or expected["decision"] == "hold":
         require(_pin(budget["join_inputs_sha256"]))
         expected["join_inputs_sha256"] = budget["join_inputs_sha256"]
@@ -76,7 +83,12 @@ def check_record(row, held=None):
 
 @dataclass(frozen=True)
 class LocalPro100:
-    """One operator-owned state root shared by every admitted local pair."""
+    """Use the operator's one fixed, budgeted builds root for all local pairs.
+
+    Preserve legacy work separately. Never select an alternative root to
+    clear a reservation. Unmetered histories cannot prove capacity and
+    therefore fail preflight before publishing an offer.
+    """
 
     root: Path
     account_sha256: str
@@ -132,6 +144,7 @@ class LocalPro100:
             uid = getattr(os, "geteuid", None)
             require(uid is not None and info.st_uid == uid() and not info.st_mode & 0o077)
             fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            start = time.monotonic()
             decision, now = self.observe(clock)
             if held is not None:
                 decision = _decision(self.account_sha256, self.image_sha256,
@@ -143,8 +156,8 @@ class LocalPro100:
                     continue
                 with _directory(Path(name), parent=parent) as slot:
                     names = os.listdir(slot)
-                    if not names:  # Pre-budget reservation.
-                        continue
+                    if "capacity.json" not in names:
+                        raise ValueError("expected the dedicated budgeted builds root")
                     raw = _read(Path("capacity.json"), 65536, parent=slot, private=True)
                     initial = document(raw)
                     if "resume.json" in names:
@@ -157,12 +170,12 @@ class LocalPro100:
                     prior = row["budget"]
                     if prior.get("policy") == _POLICY and prior["account_sha256"] == self.account_sha256:
                         if prior["decision"] != "hold":
-                            require(now.timestamp() >= prior["next_reset_at"]
-                                    and decision["next_reset_at"] > prior["next_reset_at"])
+                            _next_week(prior, decision, now)
 
             def current():
                 age = clock().timestamp() - now.timestamp()
-                return (0 <= age <= _MAX_READ_SECONDS and now.timestamp() + age < decision["next_reset_at"]
+                return (0 <= time.monotonic() - start <= _MAX_READ_SECONDS
+                        and 0 <= age <= _MAX_READ_SECONDS and now.timestamp() + age < decision["next_reset_at"]
                         and os.path.samestat(info, self.root.lstat()))
 
             require(current())

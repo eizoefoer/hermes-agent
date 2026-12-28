@@ -632,7 +632,10 @@ def serve_planned_build(
     else:
         if _join_hold is None or not (quota is quota_sha256 is recovery is None):
             raise ValueError("expected an offline Pro 100 join")
-        _pro100.observe(_budget_now)
+        # Check the entire budgeted state before advertising anything.
+        # Release the lock while waiting, then re-read under lock at claim.
+        with _pro100.reserve(state, brief_pin, _budget_now):
+            pass
     directory = Path(directory)
     if not directory.is_absolute() or directory.resolve(strict=True) != directory:
         raise ValueError("private offer directory required")

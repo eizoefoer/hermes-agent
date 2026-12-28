@@ -100,3 +100,38 @@ def test_pro100_one_weekly_claim_for_distinct_concurrent_briefs(builds):
         with _policy(builds, lambda: fresh).reserve(builds, "d" * 64, lambda: NOW):
             pytest.fail("minor reset drift must not restore spent capacity")
     assert list(builds.glob("*/capacity.json")) == [claim]
+
+
+def test_pro100_blocks_jitter_even_after_crossing_old_reset(builds):
+    policy = _policy(builds)
+    prior, _ = policy.observe(lambda: NOW)
+    reset = prior["next_reset_at"]
+    entered = NOW + timedelta(hours=1, milliseconds=100)
+    fresh = _reading()
+    fresh[1]["rateLimits"]["primary"]["resetsAt"] = reset + 1
+    next_policy = _policy(builds, lambda: fresh)
+    _reserve_planned_build(builds, "b" * 64, plan_pin="c" * 64, budget=prior,
+                           now=NOW, admission_left=None)
+    with pytest.raises(ValueError):
+        with next_policy.reserve(builds, "d" * 64, lambda: entered):
+            pytest.fail("accepted near-identical rolling reset")
+
+
+def test_pro100_rechecks_monotonic_deadline_before_publication(builds, monkeypatch):
+    from hermes_cli import factory_pro100
+
+    elapsed = [0]
+    monkeypatch.setattr(factory_pro100.time, "monotonic", lambda: elapsed[0])
+    with _policy(builds).reserve(builds, "a" * 64, lambda: NOW) as (_, _, valid):
+        assert valid()
+        elapsed[0] = 11
+        assert not valid()
+
+
+def test_pro100_requires_budgeted_root_before_offer(builds):
+    unmetered = builds / ("a" * 64) / "generated"
+    unmetered.mkdir(mode=0o700, parents=True)
+    with pytest.raises(ValueError, match="budgeted builds root"):
+        with _policy(builds).reserve(builds, "b" * 64, lambda: NOW):
+            pytest.fail("mixed accounting roots")
+    assert unmetered.is_dir()
