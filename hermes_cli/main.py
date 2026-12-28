@@ -11511,8 +11511,15 @@ def _add_factory_arguments(factory_parser):
              "rollback restores the original order. Repeat all pins with the current guided receipt. No promotion.",
     )
     observed.add_argument(
+        "--compare-control-bundle", nargs=9,
+        metavar=("RUN", "STATE", "JOIN_SHA256", "PLAN_SHA256", "REVIEW_SHA256", "SOURCE_PREVIEW",
+                 "BUNDLE_SHA256", "DIRECTORY", "MANIFEST_SHA256"),
+        help="Status only. Compare --test-evidence with a complete unguided initial suite. Use the same "
+             "selected tests, support files and image for both builds. No per-file exit codes or priority changes.",
+    )
+    observed.add_argument(
         "--control-build-claim", nargs=3, metavar=("WORKER_PLAN", "CLAIM", "SHA256"),
-        help="Original control worker plan, capacity or resume claim and trusted claim pin for --compare-control",
+        help="Original control worker plan, capacity or resume claim and trusted claim pin for either comparison",
     )
 
 

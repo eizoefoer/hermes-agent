@@ -113,7 +113,7 @@ def _test_bundle(args, outcome, read):
     files = _test_files(args, outcome, read)
     assembly = document(read("join/plan.json"))
     selection = document(read("join/result.json"))["review_plan"]
-    pins, _ = _context_map(_read(args.source_preview), assembly, selection, document(read("plan")))
+    pins, context = _context_map(_read(args.source_preview), assembly, selection, document(read("plan")))
     require(len(pins) <= 256)
     for path in outcome["selected_tests"]:
         require(pins[path] == digest(files[path]))
@@ -129,10 +129,28 @@ def _test_bundle(args, outcome, read):
     archive = _test_tar(files)
     require(len(archive) <= 1 << 20)
     return archive, dict(filename=args.join_sha256 + ".tests.tar", sha256=digest(archive),
-                         files={name: digest(data) for name, data in files.items()})
+                         files={name: digest(data) for name, data in files.items()}), context
 
 
-def _initial_suite(evidence, bundle, outcome, read):
+def _check_failure_sections(lines, failures):
+    """A comparison must cover a single report, including all failure details."""
+    rule, separator = "=" * 70, "-" * 70
+    start = next(i for i, line in enumerate(lines) if not line or line.startswith((rule, separator)))
+    index = start + int(not lines[start])
+    end = len(lines) - 4  # The common reader already verified the final summary.
+    for _ in range(failures):
+        require(index + 3 < end and lines[index] == rule and lines[index + 1].startswith("FAIL: ")
+                and lines[index + 2] == separator and lines[index + 3])
+        index += 3
+        while index < end and lines[index] != rule:
+            line = lines[index].lstrip()
+            require(not line.startswith((separator, rule, "FAIL:", "ERROR:", "Ran ", "OK", "FAILED"))
+                    and not (line.startswith("test") and " ... " in line))
+            index += 1
+    require(index == end)
+
+
+def _initial_suite(evidence, bundle, outcome, read, *, matching=False):
     """Correlate the original Factory export with a full bundle, without asserting who ran it."""
     from hermes_cli.factory_comparison import _entries, _transcript
 
@@ -167,6 +185,8 @@ def _initial_suite(evidence, bundle, outcome, read):
         # Success has one row per method, no detail section and a four-line footer.
         # A second result or error after a blank line must never project as a pass.
         require(log.decode("utf-8").splitlines()[len(cases):-4] in ([], [""]))
+    elif matching:
+        _check_failure_sections(log.decode("utf-8").splitlines(), failures)
     tests = []
     for path in selected:
         prefix = path.removesuffix(".py") + "."
@@ -174,10 +194,14 @@ def _initial_suite(evidence, bundle, outcome, read):
         tests.append(dict(path=path, test_sha256=bundle["files"][path],
                           test_count=sum(case.startswith(prefix) for case in cases),
                           failed_test_count=failed_count, verdict="fail" if failed_count else "pass"))
-    return dict(origin="retained_initial_suite", ci_verified=False, manifest_sha256=manifest,
-                archive_sha256=bundle["sha256"], log_sha256=digest(log), exit_sha256=digest(code),
-                test_count=len(cases), failed_test_count=len(failed), failure_count=failures,
-                verdict="fail" if failures else "pass", tests=tests)
+    observed = dict(origin="retained_initial_suite", ci_verified=False, manifest_sha256=manifest,
+                    archive_sha256=bundle["sha256"], log_sha256=digest(log), exit_sha256=digest(code),
+                    test_count=len(cases), failed_test_count=len(failed), failure_count=failures,
+                    verdict="fail" if failures else "pass", tests=tests)
+    if matching:
+        # Compare identities, not just counts. Never return method names or the transcript.
+        observed["methods_sha256"] = digest(_encode(sorted(cases)))
+    return observed
 
 
 def _observed_test(args, outcome, read):
@@ -624,7 +648,7 @@ def _follow_up(state, plan, brief, feedback, instructions):
                 state="review_required", live_dispatch_authorized=False)
 
 
-def _match_inputs(read, outcome, observation):
+def _match_inputs(read, outcome, observation, bundle_context=None):
     """Compare the actual pinned inputs, excluding only per-run identity and one reviewed lesson."""
     plan = document(read("plan"))
     brief = read("generation/brief.json")
@@ -639,10 +663,13 @@ def _match_inputs(read, outcome, observation):
     selection = document(read("join/result.json"))["review_plan"]
     if "context_files_sha256" not in assembly:
         # Earlier joins pinned the complete file map through the source preview.
-        files, context = _context_map(read("preview"), assembly, selection, plan)
-        for row in observation.get("tests", [observation]):
-            require(files[row["path"]] == row["test_sha256"])
-        assembly["context_files_sha256"] = context
+        # A full bundle verified the operator's source preview including every
+        # test and helper. Do not reopen it or guess its location.
+        if bundle_context is None:
+            files, bundle_context = _context_map(read("preview"), assembly, selection, plan)
+            for row in observation.get("tests", [observation]):
+                require(files[row["path"]] == row["test_sha256"])
+        assembly["context_files_sha256"] = bundle_context
     containers, runtime = set(), []
     for arm in plan["arms"]:
         require(arm.pop("brief_sha256") == digest(brief))
@@ -673,21 +700,28 @@ def _lesson_delta(control, guided):
     before, after = control["local_execution"], guided["local_execution"]
     require(before[sibling] == after[sibling] and before[slot]["prompt_sha256"] != after[slot]["prompt_sha256"])
     old, new = control["observed_test"], guided["observed_test"]
+    if "methods_sha256" in old:
+        require(old["methods_sha256"] == new["methods_sha256"])
+        evidence = dict(origin="retained_initial_suite", control_manifest_sha256=old["manifest_sha256"],
+                        control_archive_sha256=old["archive_sha256"], control_log_sha256=old["log_sha256"])
+    else:
+        evidence = dict(origin="operator_supplied", control_execution_sha256=old["execution_sha256"])
     fixed, regressed, remaining = [], [], []
     for a, b in zip(old.get("tests", [old]), new.get("tests", [new]), strict=True):
         require(a["path"] == b["path"] and a["test_sha256"] == b["test_sha256"])
-        if b["exit"]:
-            (remaining if a["exit"] else regressed).append(a["path"])
-        elif a["exit"]:
+        # Both readers verify a file verdict. Only separate execution captures
+        # have per-file exit codes. Do not manufacture them from a suite exit.
+        if b["verdict"] == "fail":
+            (remaining if a["verdict"] == "fail" else regressed).append(a["path"])
+        elif a["verdict"] == "fail":
             fixed.append(a["path"])
     changed = (before[slot]["output_sha256"] != after[slot]["output_sha256"]
                and old["archive_sha256"] != new["archive_sha256"])
     recommend = changed and fixed and not regressed and not remaining
     return dict(control_receipt_sha256=control["receipt_sha256"], control_join_sha256=control["join_sha256"],
                 control_plan_sha256=control["outcome"]["generation"]["plan_sha256"],
-                control_execution_sha256=old["execution_sha256"], fixed=fixed, regressed=regressed,
-                still_failing=remaining, changed=changed, origin="operator_supplied", ci_verified=False,
-                recommendation="consider_for_review" if recommend else "withhold")
+                fixed=fixed, regressed=regressed, still_failing=remaining, changed=changed, ci_verified=False,
+                recommendation="consider_for_review" if recommend else "withhold", **evidence)
 
 
 def _guided_order(action, result, delta, execution_pin):
@@ -716,8 +750,9 @@ def _guided_order(action, result, delta, execution_pin):
 
 def run(args, *, now, expected_generation=None, admission=None):
     control = getattr(args, "compare_control", None)
+    bundle = getattr(args, "compare_control_bundle", None)
     claim = getattr(args, "control_build_claim", None)
-    if control is None:
+    if control is None and bundle is None:
         require(claim is None)
         return _run_one(args, now=now, expected_generation=expected_generation, admission=admission)
 
@@ -726,13 +761,20 @@ def run(args, *, now, expected_generation=None, admission=None):
     from argparse import Namespace
 
     require(args.action in {"status", "prioritize", "rollback"} and admission is expected_generation is None)
-    require(args.lesson_review_sha256 and args.local_image_sha256 and args.generation_plan_sha256 and args.execution)
-    root, state, joined, plan, receipt, capture, pin = control
+    require(args.lesson_review_sha256 and args.local_image_sha256 and args.generation_plan_sha256)
+    if bundle is not None:
+        require(control is None and args.action == "status" and args.test_evidence and args.test_bundle_sha256)
+        root, state, joined, plan, receipt, preview, archive, export, pin = bundle
+        control_inputs = dict(source_preview=Path(preview), test_bundle_sha256=archive, test_evidence=(export, pin))
+    else:
+        require(args.execution)
+        root, state, joined, plan, receipt, capture, pin = control
+        control_inputs = dict(execution=Path(capture), execution_sha256=pin)
     inspection = Namespace(**dict(vars(args), action="status"))
     baseline = Namespace(**dict(vars(inspection), run=Path(root), state_dir=Path(state), join_sha256=joined,
-                                generation_plan_sha256=plan, expect_sha256=receipt, execution=Path(capture),
-                                execution_sha256=pin, lesson_review_sha256=None, compare_control=None,
-                                worker_plan=None, build_claim=None, build_claim_sha256=None))
+                                generation_plan_sha256=plan, expect_sha256=receipt, lesson_review_sha256=None,
+                                compare_control=None, compare_control_bundle=None, worker_plan=None,
+                                build_claim=None, build_claim_sha256=None, **control_inputs))
     if claim is not None:
         worker_plan, claim_path, baseline.build_claim_sha256 = claim
         baseline.worker_plan, baseline.build_claim = Path(worker_plan), Path(claim_path)
@@ -768,7 +810,7 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
         require(args.action in {"preview", "follow-up"} and evidence is None and not match and paired is None)
         require(_matches(_SHA256, args.page_sha256) and getattr(args, "generated_review_sha256", None) is None)
     if evidence is not None:
-        require(args.action == "status" and not match and paired is None)
+        require(args.action == "status" and (paired is None or paired[0] == "status"))
     if staging or bundle_pin is not None:
         # Reuse every status gate, including any existing held/resumed claim binding.
         from argparse import Namespace
@@ -859,9 +901,10 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             lineage["local_execution"] = verify_local_execution(
                 lambda name: _read(Path(name), parent=inputs), verified, image_pin,
             )
+        bundle_context = None
         if staging or bundle_pin is not None:
             require(result["phase"] == "review_required" and result is old)
-            data, details = _test_bundle(args, outcome, read)
+            data, details, bundle_context = _test_bundle(args, outcome, read)
             if not staging:
                 require(details["sha256"] == bundle_pin)
             _stage_once(fd, Path(details["filename"]), data, existing=not staging)
@@ -869,17 +912,22 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             if first is not None:
                 lineage["preview"] = _first_pass_preview(fd, first, details, outcome, read, page_pin, existing=follow_up)
             elif evidence is not None:
-                lineage["observed_test"] = _initial_suite(evidence, details, outcome, read)
+                lineage["observed_test"] = _initial_suite(
+                    evidence, details, outcome, read, matching=match or paired is not None,
+                )
         if paired is not None:
             # Finish all matching under the guided lock, before the existing
             # compare-and-replace. Never write to the control or source inputs.
             action, plain, original, workers = paired
             observed = lineage["observed_test"]
-            current, others = _match_inputs(read, outcome, observed)
+            current, others = _match_inputs(read, outcome, observed, bundle_context)
             require(original == current and len(workers | others) == 4)
             delta = _lesson_delta(plain, dict(result, **lineage))
             lineage["lesson_comparison"] = delta
-            result = _guided_order(action, result, delta, observed["execution_sha256"])
+            if evidence is not None:
+                delta["methods_sha256"] = observed.pop("methods_sha256")
+            else:
+                result = _guided_order(action, result, delta, observed["execution_sha256"])
         encoded = _encode(result)
         if result is not old:
             _save(fd, name, raw, encoded)
@@ -906,7 +954,9 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
                      else comparison["baseline_order"])
         status = dict(result, receipt_sha256=digest(encoded), order=order, **lineage,
                       quota_scope="historical observation only" if result["budget"] else "offline only")
-        return (status, _match_inputs(read, outcome, lineage["observed_test"])) if match else status
+        if match:
+            return status, _match_inputs(read, outcome, lineage["observed_test"], bundle_context)
+        return status
 
 
 def command(args):
