@@ -11521,7 +11521,7 @@ def _add_factory_arguments(factory_parser):
     observed.add_argument(
         "--reviewed-comparison-sha256",
         help="For prioritize or rollback with --compare-control-bundle, repeat the comparison digest from "
-             "reviewed status and pin the current receipt. Use a private review copy outside both builds. "
+             "reviewed status and pin the current receipt. Use a separate review copy outside SHA-256-named folders. "
              "Only the review list changes. No execution or promotion.",
     )
     observed.add_argument(

@@ -1939,13 +1939,17 @@ def test_retained_suite_order_requires_exact_reviewed_evidence_and_rolls_back(jo
 
 
 @pytest.mark.parametrize("copied_run", [False, True], ids=["owner-run", "copied-run"])
-def test_retained_suite_order_preserves_unbudgeted_owner_receipt(join, tmp_path, copied_run):
+@pytest.mark.parametrize("destination", ["review", "review/private-copy", "review-copy"])
+def test_retained_suite_order_preserves_unbudgeted_owner_receipt(join, tmp_path, copied_run, destination):
     guided, options, control, baseline = _retained_suite_pair(join, "fixed")
     brief = json.loads((guided.run / "join/result.json").read_bytes())["brief_sha256"]
     reservation = tmp_path / "builds" / brief
     reservation.mkdir(mode=0o700, parents=True)
-    guided.state_dir = guided.state_dir.rename(reservation / "review")
+    original = guided.state_dir.rename(reservation / "review")
+    guided.state_dir = original
     guided.run = guided.run.rename(reservation / "generated")
+    if destination != "review":
+        guided.state_dir = copytree(original, reservation / destination)
     if copied_run:
         guided.run = copytree(guided.run, tmp_path / "copied-run")
 

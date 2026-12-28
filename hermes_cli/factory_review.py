@@ -792,12 +792,13 @@ def run(args, *, now, expected_generation=None, admission=None):
         if bundle is not None:
             # Never change a control, a retained export or the original review
             # under an admitted build. Use a private copy for the review order.
-            # Even an unbudgeted owner slot stores its original receipt at
-            # <brief digest>/review. The supplied run may itself be a copy.
-            require(not (target.name == "review" and _matches(_SHA256, target.parent.name)))
+            # Native slots are named by brief digest, even without a claim.
+            # Keep the writable copy outside the whole slot, including nested
+            # copies, even if the operator supplied relocated run evidence.
+            require(not any(_matches(_SHA256, part) for part in target.parts))
             protected.append(baseline.state_dir)
             for item in (args, baseline):
-                require(target != item.run.resolve(strict=True).parent / "review")
+                require(not target.is_relative_to(item.run.resolve(strict=True).parent / "review"))
                 protected.append(Path(item.test_evidence[0]))
                 if getattr(item, "build_claim", None) is not None:
                     protected.append(Path(item.build_claim).parent)
