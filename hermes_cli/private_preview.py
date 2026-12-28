@@ -465,6 +465,10 @@ def _commit_planned_build(
     if accepted and budget is not None and budget["decision"] == "hold":
         accepted = None
         status = b"held"
+        if join_hold is not None and join_hold[1] is not None:
+            # The operator needs this independent pin to resume. Do not
+            # announce a hold if recording it failed. The slot stays spent.
+            join_hold[1](receipt_pin)
     try:
         peer.settimeout(5)
         peer.sendall(status + b" " + pin + b"\n")
@@ -477,10 +481,6 @@ def _commit_planned_build(
                 build(brief)
             else:
                 build(brief, claim=("capacity.json", receipt_pin))
-        elif accepted is None and join_hold is not None and join_hold[1] is not None:
-            # Give the operator the pin from the actual no-replace publication,
-            # even on a lost reply. Never derive it from a later file read.
-            join_hold[1](receipt_pin)
     return accepted, receipt_pin
 
 
@@ -815,7 +815,9 @@ def serve_planned_join(
 
     To resume in a later process instead of waiting on a future, provide
     on_hold(pin). Save that independent digest with the operator's trusted
-    inputs. Only a new hold invokes it. No approval comes from the digest.
+    inputs. Only a new hold invokes it, before acknowledgement. If the
+    callback fails, the reservation remains and no hold is acknowledged.
+    No approval comes from the digest.
     """
     if pro100 is not None:
         pro100.validate_route(state, local_image_sha256, units, quota, quota_sha256, recovery)
