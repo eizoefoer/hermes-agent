@@ -177,3 +177,99 @@ def test_rejects_one_container_as_evidence_for_both_workers():
         files[f"generation/right/{name}"] = files[f"generation/left/{name}"]
     with pytest.raises(ValueError, match="distinct container"):
         _verify(files)
+
+
+def _retention_evidence(outputs, *, guided_slot=None):
+    from tests.cli.test_factory_join import _bind_generation_plan, _reviewed_lesson_files
+    from tests.cli.test_factory_review import _local_inspections
+
+    files = _fixture(with_initial=False)
+    for slot, output in outputs.items():
+        files[f"generation/{slot}/generation.stdout"] = output
+
+    lesson = None
+    if guided_slot is not None:
+        lesson = _reviewed_lesson_files(files, slot=guided_slot)
+    else:
+        plan = json.loads(files["plan"])
+        brief = _encode(dict(
+            task_id=plan["arms"][0]["task_id"], output_format="function-v1",
+            arms=[dict(slot=arm["slot"], paths=[arm["path"]], instruction=arm["instruction"])
+                  for arm in plan["arms"]],
+        ))
+        files["generation/brief.json"] = brief
+        for arm in plan["arms"]:
+            arm["brief_sha256"] = _digest(brief)
+        _bind_generation_plan(files, plan)
+    _local_inspections(files, "")
+    return files, lesson
+
+
+def _retain(files, **pin_overrides):
+    from hermes_cli.factory_review import retain_function_output
+
+    pins = dict(plan_sha256=_digest(files["plan"]), batch_sha256=_digest(files[_BATCH]),
+                image_sha256=_IMAGE.removeprefix("sha256:"))
+    pins.update(pin_overrides)
+    return retain_function_output(files.__getitem__, **pins)
+
+
+@pytest.mark.parametrize(("retained", "rejected", "bad_output", "reason"), [
+    ("left", "right", b"```text\ndef other():\n    return 0\n```\n", "python_block"),
+    ("right", "left", b"def incomplete(\n", "invalid_python"),
+    ("left", "right", b"def one(): pass\ndef two(): pass\n", "single_function"),
+])
+def test_retain_function_output_returns_the_exact_append(retained, rejected, bad_output, reason):
+    function = b"def answer():\n    return 42\n"
+    valid_output = b"```python\n" + function + b"```\n [end of text]\n\n\n"
+    files, _ = _retention_evidence({retained: valid_output, rejected: bad_output})
+    before = files.copy()
+
+    metadata, data = _retain(files)
+
+    assert data == f"# synthetic {retained}\n\n\n".encode() + function
+    assert dict(
+        retained_slot=retained, rejected_slot=rejected, rejection=reason,
+        output_sha256=_digest(valid_output), rejected_output_sha256=_digest(bad_output),
+        file_sha256=_digest(data), plan_sha256=_digest(files["plan"]),
+        batch_sha256=_digest(files[_BATCH]), state="review_required",
+    ).items() <= metadata.items()
+    assert metadata["live_dispatch_authorized"] is False
+    assert metadata["retry_authorized"] is False
+    assert files == before
+
+
+def test_retain_function_output_checks_the_reviewed_lesson_and_rejects_reference_prose():
+    output = b'def answer():\n    "Check the zero case before returning a count."\n    return 0\n'
+    files, lesson = _retention_evidence({"left": output}, guided_slot="left")
+    pin = lesson["lesson_review_sha256"]
+
+    metadata, data = _retain(files, lesson_review_sha256=pin)
+
+    assert data == b"# synthetic right\n\n\ndef right():\n    return 1\n"
+    assert dict(retained_slot="right", rejected_slot="left", rejection="reference_prose",
+                lesson_slot="left", lesson_review_sha256=pin).items() <= metadata.items()
+    for wrong_pin in (None, "0" * 64):
+        with pytest.raises(ValueError):
+            _retain(files, lesson_review_sha256=wrong_pin)
+
+
+@pytest.mark.parametrize("outputs", [{}, {"left": b"pass\n", "right": b"pass\n"}], ids=["both-good", "both-bad"])
+def test_retain_function_output_rejects_pairs_without_exactly_one_format_failure(outputs):
+    files, _ = _retention_evidence(outputs)
+    with pytest.raises(ValueError):
+        _retain(files)
+
+
+@pytest.mark.parametrize("path", ["generation/right/generation.stdout", "generation/brief.json"])
+def test_retain_function_output_rejects_tampered_evidence(path):
+    files, _ = _retention_evidence({"right": b"pass\n"})
+    files[path] += b"\n"
+    with pytest.raises(ValueError):
+        _retain(files)
+
+
+def test_retain_function_output_rejects_a_wrong_image_pin():
+    files, _ = _retention_evidence({"right": b"pass\n"})
+    with pytest.raises(ValueError):
+        _retain(files, image_sha256="0" * 64)

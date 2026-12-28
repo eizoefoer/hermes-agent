@@ -99,6 +99,14 @@ def _transcript(raw, exit_code, suites):
     return list(cases), list(failures), count
 
 
+class WorkerFormatError(ValueError):
+    """A known function-v1 output rejection, distinct from unverified evidence."""
+
+    def __init__(self, reason, message):
+        self.reason = reason
+        super().__init__(message)
+
+
 def _worker_edit(arm, raw, *, reviewed_lesson=None):
     """Match the function-v1 producer's append rule without executing its output."""
     require(arm.get("output_format") == "function-v1")
@@ -109,21 +117,23 @@ def _worker_edit(arm, raw, *, reviewed_lesson=None):
     if text.startswith("```"):
         block = re.fullmatch(r"```python\r?\n(.*?\n)```[ \t\r\n]*", text, re.S)
         if block is None:
-            raise ValueError("expected one Python block")
+            raise WorkerFormatError("python_block", "expected one Python block")
         text = block[1]
     try:
         body = ast.parse(text).body
     except (SyntaxError, RecursionError, OverflowError):
-        raise ValueError("invalid worker function") from None
-    require(len(body) == 1 and isinstance(body[0], ast.FunctionDef) and not body[0].decorator_list)
+        raise WorkerFormatError("invalid_python", "invalid worker function") from None
+    if len(body) != 1 or not isinstance(body[0], ast.FunctionDef) or body[0].decorator_list:
+        raise WorkerFormatError("single_function", "expected one undecorated function")
     if "reference" in arm:
         # Match the producer's reference-only rule without rewriting worker bytes.
         import io
         import tokenize
 
-        require(not any(isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
-                        and isinstance(n.value.value, str) for n in ast.walk(body[0])))
-        require(not any(t.type == tokenize.COMMENT for t in tokenize.generate_tokens(io.StringIO(text).readline)))
+        if (any(isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
+                and isinstance(n.value.value, str) for n in ast.walk(body[0]))
+                or any(t.type == tokenize.COMMENT for t in tokenize.generate_tokens(io.StringIO(text).readline))):
+            raise WorkerFormatError("reference_prose", "reference-only output contains prose or comments")
     source = arm["source"]
     return ((source + "\n\n" if source else "") + text + ("" if text.endswith("\n") else "\n")).encode()
 

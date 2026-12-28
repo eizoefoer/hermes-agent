@@ -248,6 +248,64 @@ def _bind_inspections(read, outcome):
         }
 
 
+def retain_function_output(read, *, plan_sha256, batch_sha256, image_sha256, lesson_review_sha256=None):
+    """Recover one edit as data when both jobs finished but one output cannot join.
+
+    The caller confines reads to an unjoined run and verifies the spent claim.
+    No code is executed, no files are written and no replacement is authorized.
+    """
+    from hermes_cli.factory_comparison import WorkerFormatError
+    from hermes_cli.factory_outcome import _evidence, _join_lesson
+
+    # Use the same bytes throughout validation and extraction.
+    files = {}
+
+    def snapshot(name):
+        if name not in files:
+            files[name] = read(name)
+        return files[name]
+
+    outcome = verify_outcome(snapshot, plan_sha256=plan_sha256, batch_sha256=batch_sha256)
+    plan = document(snapshot("plan"))
+    arms = _arms(plan)
+    require(plan["budget"] == {"generation": 2})
+    require(all(arm.get("output_format") == "function-v1" for arm in arms.values()))
+    brief_pin = arms["left"]["brief_sha256"]
+    brief = _evidence(snapshot, "generation/brief.json", digest=brief_pin)
+    lesson = None
+    if lesson_review_sha256 is not None:
+        lesson = _join_lesson(brief, arms, lesson_review_sha256)
+    else:
+        require(all("reference" not in arm and "lesson_review_sha256" not in arm for arm in arms.values()))
+        assignments = [dict(slot=slot, paths=[arms[slot]["path"]], instruction=arms[slot]["instruction"])
+                       for slot in ("left", "right")]
+        require(document(brief) == dict(task_id=outcome["task_id"], output_format="function-v1", arms=assignments))
+
+    _bind_inspections(snapshot, outcome)
+    verify_local_execution(snapshot, outcome, image_sha256)
+    edits, rejected = {}, {}
+    for slot, arm in arms.items():
+        raw = snapshot(f"generation/{slot}/generation.stdout")
+        try:
+            edits[slot] = _worker_edit(arm, raw, reviewed_lesson=lesson)
+        except WorkerFormatError as exc:
+            rejected[slot] = exc.reason
+    require(len(edits) == len(rejected) == 1)
+    (retained, data), = edits.items()
+    (failed, reason), = rejected.items()
+    workers = outcome["workers"]
+    result = dict(
+        state="review_required", live_dispatch_authorized=False, retry_authorized=False,
+        task_id=outcome["task_id"], plan_sha256=plan_sha256, batch_sha256=batch_sha256,
+        brief_sha256=brief_pin, retained_slot=retained, rejected_slot=failed, rejection=reason,
+        output_sha256=workers[retained]["output_sha256"], file_sha256=digest(data),
+        rejected_output_sha256=workers[failed]["output_sha256"],
+    )
+    if lesson is not None:
+        result.update(lesson_slot=lesson["slot"], lesson_review_sha256=lesson["lesson_review_sha256"])
+    return result, data
+
+
 def _check_worker_jobs(read, checked, outcome):
     observed = document(checked("workers.json"))["jobs"]
     require(observed.keys() == outcome["workers"].keys())
