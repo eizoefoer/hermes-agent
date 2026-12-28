@@ -1768,11 +1768,7 @@ def _retained_suite_evidence(staged_test_inputs, *, failed, right_method="test_r
                       test_evidence=(evidence, _digest(manifest)))
 
 
-@pytest.mark.parametrize("scenario", ["fixed", "legacy", "remaining", "method_drift", "extra_result", "prioritize"])
-def test_status_compares_complete_retained_lesson_suites(join, tmp_path, monkeypatch, capsys, scenario):
-    from hermes_cli import config
-    from hermes_cli.main import main
-
+def _retained_suite_pair(join, scenario):
     context_mode = "legacy" if scenario == "legacy" else "current"
     control = _control_join(join)
     control, baseline = _retained_suite_evidence(
@@ -1784,13 +1780,28 @@ def test_status_compares_complete_retained_lesson_suites(join, tmp_path, monkeyp
         failed=scenario == "remaining",
         right_method="test_other" if scenario == "method_drift" else "test_right",
     )
+    return guided, options, control, baseline
+
+
+def _control_bundle_args(control, baseline):
+    export, manifest = baseline["test_evidence"]
+    return [str(control.run), str(control.state_dir), control.join_sha256, control.generation_plan_sha256,
+            baseline["expect_sha256"], str(baseline["source_preview"]), baseline["test_bundle_sha256"],
+            str(export), manifest]
+
+
+@pytest.mark.parametrize("scenario", ["fixed", "legacy", "remaining", "method_drift", "extra_result", "prioritize"])
+def test_status_compares_complete_retained_lesson_suites(join, tmp_path, monkeypatch, capsys, scenario):
+    from hermes_cli import config
+    from hermes_cli.main import main
+
+    guided, options, control, baseline = _retained_suite_pair(join, scenario)
     if scenario == "legacy":
         assert not (control.run / "preview").exists()
         assert not (guided.run / "preview").exists()
     test_file, test_pin = options["additional_selected_test"][0]
     helper, support_file = options["test_support"][0]
     export, manifest = options["test_evidence"]
-    control_export, control_manifest = baseline["test_evidence"]
     status_flags = [
         "hermes", "factory", "status", "--run", str(guided.run), "--state-dir", str(guided.state_dir),
         "--join-sha256", guided.join_sha256, "--generation-plan-sha256", guided.generation_plan_sha256,
@@ -1809,11 +1820,7 @@ def test_status_compares_complete_retained_lesson_suites(join, tmp_path, monkeyp
     assert standalone["observed_test"]["test_count"] == 2
     assert standalone["observed_test"]["failure_count"] == int(scenario == "remaining")
 
-    paired_flags = status_flags + [
-        "--compare-control-bundle", str(control.run), str(control.state_dir), control.join_sha256,
-        control.generation_plan_sha256, baseline["expect_sha256"], str(baseline["source_preview"]),
-        baseline["test_bundle_sha256"], str(control_export), control_manifest,
-    ]
+    paired_flags = status_flags + ["--compare-control-bundle", *_control_bundle_args(control, baseline)]
     if scenario == "prioritize":
         paired_flags[2] = "prioritize"
     monkeypatch.setattr(sys, "argv", paired_flags)
@@ -1832,6 +1839,7 @@ def test_status_compares_complete_retained_lesson_suites(join, tmp_path, monkeyp
         assert delta["regressed"] == []
         assert delta["still_failing"] == ([] if improved else ["test_right.py"])
         assert delta["recommendation"] == ("consider_for_review" if improved else "withhold")
+        assert len(bytes.fromhex(delta["comparison_sha256"])) == 32
         assert "control_execution_sha256" not in delta
         observed = compared["observed_test"]
         assert "execution_sha256" not in observed
@@ -1841,7 +1849,144 @@ def test_status_compares_complete_retained_lesson_suites(join, tmp_path, monkeyp
         assert compared["live_dispatch_authorized"] is False
         assert compared["outcome"]["tests_executed"] is compared["outcome"]["candidate_executed"] is False
         assert compared == standalone
+        if scenario == "remaining":
+            order_flags = paired_flags.copy()
+            order_flags[2] = "prioritize"
+            monkeypatch.setattr(sys, "argv", order_flags + ["--reviewed-comparison-sha256", delta["comparison_sha256"]])
+            with pytest.raises(SystemExit, match="Factory review refused"):
+                main()
+            assert capsys.readouterr().out == ""
     assert _snapshot(tmp_path) == before
+
+
+def test_retained_suite_order_requires_exact_reviewed_evidence_and_rolls_back(join, tmp_path):
+    guided, options, control, baseline = _retained_suite_pair(join, "fixed")
+    control_export, _ = baseline["test_evidence"]
+    paired = dict(options, compare_control_bundle=_control_bundle_args(control, baseline))
+    initial = _run(guided, "status", **paired)
+    pin = initial["lesson_comparison"]["comparison_sha256"]
+    assert _run(guided, "status", **paired) == initial
+    assert initial["order"] == ["test_left.py", "test_right.py"]
+
+    # A second, valid manifest records the same verdicts with different log bytes.
+    export, _ = options["test_evidence"]
+    replacement = tmp_path / "replacement-evidence"
+    copytree(export, replacement)
+    log = replacement / "initial-tests.log"
+    old_log = log.read_bytes()
+    new_log = old_log.replace(b"0.001s", b"0.002s")
+    assert new_log != old_log
+    log.write_bytes(new_log)
+    manifest = replacement / "verified-inputs.sha256"
+    data = manifest.read_bytes().replace(_digest(old_log).encode(), _digest(new_log).encode())
+    manifest.write_bytes(data)
+    alternative = dict(paired, test_evidence=(replacement, _digest(data)))
+    compared = _run(guided, "status", **alternative)
+    alternate_pin = compared["lesson_comparison"]["comparison_sha256"]
+    assert compared["lesson_comparison"]["fixed"] == initial["lesson_comparison"]["fixed"]
+    assert alternate_pin != pin
+
+    def refuse(action, inputs, **overrides):
+        before = _snapshot(tmp_path)
+        with pytest.raises((ValueError, OSError)):
+            _run(guided, action, **dict(inputs, **overrides))
+        assert _snapshot(tmp_path) == before
+
+    refuse("prioritize", alternative, reviewed_comparison_sha256=pin)
+    refuse("prioritize", paired, reviewed_comparison_sha256=pin.upper())
+
+    # The same reviewed digests must still be checked against both archives.
+    for source in (export, control_export):
+        log = source / "initial-tests.log"
+        original = log.read_bytes()
+        log.write_bytes(original + b"changed\n")
+        refuse("prioritize", paired, reviewed_comparison_sha256=pin)
+        log.write_bytes(original)
+
+    receipt, = guided.state_dir.glob("*.json")
+    allowed_changes = {guided.state_dir.relative_to(tmp_path), receipt.relative_to(tmp_path)}
+    preserved = {path: value for path, value in _snapshot(tmp_path).items() if path not in allowed_changes}
+    prioritized = _run(guided, "prioritize", **paired, reviewed_comparison_sha256=pin)
+    current = prioritized["receipt_sha256"]
+    current_inputs = dict(paired, expect_sha256=current)
+    assert current != initial["receipt_sha256"]
+    assert _digest(receipt.read_bytes()) == current
+    assert prioritized["phase"] == "prioritized"
+    assert prioritized["prioritized_from"] == initial["receipt_sha256"]
+    assert prioritized["order"] == ["test_right.py", "test_left.py"]
+    assert prioritized["observed_test"] == initial["observed_test"]
+    assert _run(guided, "status", **current_inputs) == prioritized
+    assert {path: value for path, value in _snapshot(tmp_path).items() if path not in allowed_changes} == preserved
+
+    refuse("prioritize", current_inputs, reviewed_comparison_sha256=pin)
+    refuse("rollback", paired, reviewed_comparison_sha256=pin)
+    refuse("rollback", current_inputs)
+    refuse("rollback", alternative, expect_sha256=current, reviewed_comparison_sha256=alternate_pin)
+
+    restored = _run(guided, "rollback", **current_inputs, reviewed_comparison_sha256=pin)
+    restored_inputs = dict(paired, expect_sha256=restored["receipt_sha256"])
+    assert restored["phase"] == "rolled_back"
+    assert restored["restored_from"] == current
+    assert restored["order"] == initial["order"]
+    assert restored["state"] == initial["state"] == "review_required"
+    assert restored["live_dispatch_authorized"] is False
+    assert restored["outcome"] == initial["outcome"]
+    assert _digest(receipt.read_bytes()) == restored["receipt_sha256"]
+    assert _run(guided, "status", **restored_inputs) == restored
+    assert {path: value for path, value in _snapshot(tmp_path).items() if path not in allowed_changes} == preserved
+    refuse("prioritize", restored_inputs, reviewed_comparison_sha256=pin)
+    refuse("rollback", restored_inputs, reviewed_comparison_sha256=pin)
+
+
+@pytest.mark.parametrize("copied_run", [False, True], ids=["owner-run", "copied-run"])
+@pytest.mark.parametrize("destination", ["review", "review/private-copy", "review-copy"])
+def test_retained_suite_order_preserves_unbudgeted_owner_receipt(join, tmp_path, copied_run, destination):
+    guided, options, control, baseline = _retained_suite_pair(join, "fixed")
+    brief = json.loads((guided.run / "join/result.json").read_bytes())["brief_sha256"]
+    reservation = tmp_path / "builds" / brief
+    reservation.mkdir(mode=0o700, parents=True)
+    original = guided.state_dir.rename(reservation / "review")
+    guided.state_dir = original
+    guided.run = guided.run.rename(reservation / "generated")
+    if destination != "review":
+        guided.state_dir = copytree(original, reservation / destination)
+    if copied_run:
+        guided.run = copytree(guided.run, tmp_path / "copied-run")
+
+    paired = dict(options, compare_control_bundle=_control_bundle_args(control, baseline))
+    before = _snapshot(tmp_path)
+    assert _run(guided, "status", **options)["phase"] == "review_required"
+    compared = _run(guided, "status", **paired)
+    delta = compared["lesson_comparison"]
+    assert compared["receipt_sha256"] == options["expect_sha256"]
+    assert "build_lineage" not in compared
+    assert delta["recommendation"] == "consider_for_review"
+    with pytest.raises(ValueError):
+        _run(guided, "prioritize", **paired, reviewed_comparison_sha256=delta["comparison_sha256"])
+    assert _snapshot(tmp_path) == before
+
+
+def test_retained_suite_order_requires_original_capacity_reservation(join, tmp_path):
+    guided, options, control, baseline = _retained_suite_pair(join, "fixed")
+    claim, lineage = _build_lineage_inputs(guided)
+    original = claim["build_claim"]
+    transferred = copytree(original.parent, tmp_path / "transferred" / original.parent.name) / original.name
+    paired = dict(options, compare_control_bundle=_control_bundle_args(control, baseline), **claim)
+    copied_claim = dict(paired, build_claim=transferred)
+    before = _snapshot(tmp_path)
+    copied_status = _run(guided, "status", **copied_claim)
+    assert copied_status["build_lineage"] == lineage
+    assert copied_status["lesson_comparison"]["recommendation"] == "consider_for_review"
+    assert _snapshot(tmp_path) == before
+    with pytest.raises(ValueError):
+        _run(guided, "prioritize", **copied_claim,
+             reviewed_comparison_sha256=copied_status["lesson_comparison"]["comparison_sha256"])
+    assert _snapshot(tmp_path) == before
+
+    approved = _run(guided, "status", **paired)
+    prioritized = _run(guided, "prioritize", **paired,
+                       reviewed_comparison_sha256=approved["lesson_comparison"]["comparison_sha256"])
+    assert prioritized["order"] == ["test_right.py", "test_left.py"]
 
 
 @pytest.mark.parametrize("failed", [False, True])

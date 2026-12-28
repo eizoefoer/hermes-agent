@@ -11479,7 +11479,8 @@ def _add_factory_arguments(factory_parser):
     staging.add_argument("--source-preview", type=Path, help="Original check-context JSON bound to the join")
     staging.add_argument("--test-support", action="append", nargs=2, metavar=("NAME", "FILE"),
                          help="Repeat for each remaining path from the verified source preview and its local copy")
-    staging.add_argument("--test-bundle-sha256", help="Pin the staged archive for status, first-pass preview or follow-up")
+    staging.add_argument("--test-bundle-sha256",
+                         help="Pin the staged archive for status, paired order, first-pass preview or follow-up")
     staging.add_argument(
         "--first-pass-evidence", nargs=2, metavar=("DIRECTORY", "MANIFEST_SHA256"),
         help="Preview or follow-up. Supply the original passing export and its verified-inputs.sha256 pin, the same "
@@ -11487,7 +11488,7 @@ def _add_factory_arguments(factory_parser):
     )
     staging.add_argument(
         "--test-evidence", nargs=2, metavar=("DIRECTORY", "MANIFEST_SHA256"),
-        help="Status only. With the same stage-tests inputs and --test-bundle-sha256, match a retained "
+        help="For status or paired review order, match the staged archive with a retained "
              "Factory initial verbose unittest export (top-level modules, ok or assertion failures) "
              "and its verified-inputs.sha256 pin. No execution or approval.",
     )
@@ -11514,8 +11515,14 @@ def _add_factory_arguments(factory_parser):
         "--compare-control-bundle", nargs=9,
         metavar=("RUN", "STATE", "JOIN_SHA256", "PLAN_SHA256", "REVIEW_SHA256", "SOURCE_PREVIEW",
                  "BUNDLE_SHA256", "DIRECTORY", "MANIFEST_SHA256"),
-        help="Status only. Compare --test-evidence with a complete unguided initial suite. Use the same "
-             "selected tests, support files and image for both builds. No per-file exit codes or priority changes.",
+        help="Compare --test-evidence with a complete unguided initial suite. Use the same selected tests, "
+             "support files and image. Status reads only and returns lesson_comparison.comparison_sha256.",
+    )
+    observed.add_argument(
+        "--reviewed-comparison-sha256",
+        help="For prioritize or rollback with --compare-control-bundle, repeat the comparison digest from "
+             "reviewed status and pin the current receipt. Use a separate review copy outside SHA-256-named folders. "
+             "Only the review list changes. No execution or promotion.",
     )
     observed.add_argument(
         "--control-build-claim", nargs=3, metavar=("WORKER_PLAN", "CLAIM", "SHA256"),
