@@ -113,7 +113,7 @@ def _test_bundle(args, outcome, read):
     files = _test_files(args, outcome, read)
     assembly = document(read("join/plan.json"))
     selection = document(read("join/result.json"))["review_plan"]
-    pins, _ = _context_map(_read(args.source_preview), assembly, selection, document(read("plan")))
+    pins, context = _context_map(_read(args.source_preview), assembly, selection, document(read("plan")))
     require(len(pins) <= 256)
     for path in outcome["selected_tests"]:
         require(pins[path] == digest(files[path]))
@@ -129,7 +129,25 @@ def _test_bundle(args, outcome, read):
     archive = _test_tar(files)
     require(len(archive) <= 1 << 20)
     return archive, dict(filename=args.join_sha256 + ".tests.tar", sha256=digest(archive),
-                         files={name: digest(data) for name, data in files.items()})
+                         files={name: digest(data) for name, data in files.items()}), context
+
+
+def _check_failure_sections(lines, failures):
+    """A comparison must cover a single report, including all failure details."""
+    rule, separator = "=" * 70, "-" * 70
+    start = next(i for i, line in enumerate(lines) if not line or line.startswith((rule, separator)))
+    index = start + int(not lines[start])
+    end = len(lines) - 4  # The common reader already verified the final summary.
+    for _ in range(failures):
+        require(index + 3 < end and lines[index] == rule and lines[index + 1].startswith("FAIL: ")
+                and lines[index + 2] == separator and lines[index + 3])
+        index += 3
+        while index < end and lines[index] != rule:
+            line = lines[index].lstrip()
+            require(not line.startswith((separator, rule, "FAIL:", "ERROR:", "Ran ", "OK", "FAILED"))
+                    and not (line.startswith("test") and " ... " in line))
+            index += 1
+    require(index == end)
 
 
 def _initial_suite(evidence, bundle, outcome, read, *, matching=False):
@@ -167,6 +185,8 @@ def _initial_suite(evidence, bundle, outcome, read, *, matching=False):
         # Success has one row per method, no detail section and a four-line footer.
         # A second result or error after a blank line must never project as a pass.
         require(log.decode("utf-8").splitlines()[len(cases):-4] in ([], [""]))
+    elif matching:
+        _check_failure_sections(log.decode("utf-8").splitlines(), failures)
     tests = []
     for path in selected:
         prefix = path.removesuffix(".py") + "."
@@ -628,7 +648,7 @@ def _follow_up(state, plan, brief, feedback, instructions):
                 state="review_required", live_dispatch_authorized=False)
 
 
-def _match_inputs(read, outcome, observation):
+def _match_inputs(read, outcome, observation, bundle_context=None):
     """Compare the actual pinned inputs, excluding only per-run identity and one reviewed lesson."""
     plan = document(read("plan"))
     brief = read("generation/brief.json")
@@ -643,10 +663,13 @@ def _match_inputs(read, outcome, observation):
     selection = document(read("join/result.json"))["review_plan"]
     if "context_files_sha256" not in assembly:
         # Earlier joins pinned the complete file map through the source preview.
-        files, context = _context_map(read("preview"), assembly, selection, plan)
-        for row in observation.get("tests", [observation]):
-            require(files[row["path"]] == row["test_sha256"])
-        assembly["context_files_sha256"] = context
+        # A full bundle verified the operator's source preview including every
+        # test and helper. Do not reopen it or guess its location.
+        if bundle_context is None:
+            files, bundle_context = _context_map(read("preview"), assembly, selection, plan)
+            for row in observation.get("tests", [observation]):
+                require(files[row["path"]] == row["test_sha256"])
+        assembly["context_files_sha256"] = bundle_context
     containers, runtime = set(), []
     for arm in plan["arms"]:
         require(arm.pop("brief_sha256") == digest(brief))
@@ -878,9 +901,10 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             lineage["local_execution"] = verify_local_execution(
                 lambda name: _read(Path(name), parent=inputs), verified, image_pin,
             )
+        bundle_context = None
         if staging or bundle_pin is not None:
             require(result["phase"] == "review_required" and result is old)
-            data, details = _test_bundle(args, outcome, read)
+            data, details, bundle_context = _test_bundle(args, outcome, read)
             if not staging:
                 require(details["sha256"] == bundle_pin)
             _stage_once(fd, Path(details["filename"]), data, existing=not staging)
@@ -896,7 +920,7 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             # compare-and-replace. Never write to the control or source inputs.
             action, plain, original, workers = paired
             observed = lineage["observed_test"]
-            current, others = _match_inputs(read, outcome, observed)
+            current, others = _match_inputs(read, outcome, observed, bundle_context)
             require(original == current and len(workers | others) == 4)
             delta = _lesson_delta(plain, dict(result, **lineage))
             lineage["lesson_comparison"] = delta
@@ -930,7 +954,9 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
                      else comparison["baseline_order"])
         status = dict(result, receipt_sha256=digest(encoded), order=order, **lineage,
                       quota_scope="historical observation only" if result["budget"] else "offline only")
-        return (status, _match_inputs(read, outcome, lineage["observed_test"])) if match else status
+        if match:
+            return status, _match_inputs(read, outcome, lineage["observed_test"], bundle_context)
+        return status
 
 
 def command(args):

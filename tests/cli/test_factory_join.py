@@ -1723,7 +1723,7 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
         assert phases == expected_phases
 
 
-def _retained_suite_evidence(staged_test_inputs, *, failed, right_method="test_right"):
+def _retained_suite_evidence(staged_test_inputs, *, failed, right_method="test_right", extra_result=False):
     join, options, _ = staged_test_inputs
     bundle = _run(join, "stage-tests", **options)["test_bundle"]
     raw = (join.state_dir / bundle["filename"]).read_bytes()
@@ -1749,6 +1749,8 @@ def _retained_suite_evidence(staged_test_inputs, *, failed, right_method="test_r
     right_case = f"{right_method} (test_right.Example.{right_method})"
     lines = ["test_left (test_left.Example.test_left) ... ok",
              right_case + (" ... FAIL" if failed else " ... ok"), ""]
+    if extra_result:
+        lines.append("test_extra (test_right.Example.test_extra) ... ERROR")
     if failed:
         lines += ["=" * 70, f"FAIL: {right_case}",
                   "-" * 70, "AssertionError: private synthetic log", ""]
@@ -1766,20 +1768,25 @@ def _retained_suite_evidence(staged_test_inputs, *, failed, right_method="test_r
                       test_evidence=(evidence, _digest(manifest)))
 
 
-@pytest.mark.parametrize("scenario", ["fixed", "remaining", "method_drift", "prioritize"])
+@pytest.mark.parametrize("scenario", ["fixed", "legacy", "remaining", "method_drift", "extra_result", "prioritize"])
 def test_status_compares_complete_retained_lesson_suites(join, tmp_path, monkeypatch, capsys, scenario):
     from hermes_cli import config
     from hermes_cli.main import main
 
+    context_mode = "legacy" if scenario == "legacy" else "current"
     control = _control_join(join)
     control, baseline = _retained_suite_evidence(
-        _staged_test_inputs(control, _paired_generation_files(control, guided=False)), failed=True,
+        _staged_test_inputs(control, _paired_generation_files(control, guided=False), context_mode=context_mode),
+        failed=True, extra_result=scenario == "extra_result",
     )
     guided, options = _retained_suite_evidence(
-        _staged_test_inputs(join, _paired_generation_files(join, guided=True)),
+        _staged_test_inputs(join, _paired_generation_files(join, guided=True), context_mode=context_mode),
         failed=scenario == "remaining",
         right_method="test_other" if scenario == "method_drift" else "test_right",
     )
+    if scenario == "legacy":
+        assert not (control.run / "preview").exists()
+        assert not (guided.run / "preview").exists()
     test_file, test_pin = options["additional_selected_test"][0]
     helper, support_file = options["test_support"][0]
     export, manifest = options["test_evidence"]
@@ -1810,7 +1817,7 @@ def test_status_compares_complete_retained_lesson_suites(join, tmp_path, monkeyp
     if scenario == "prioritize":
         paired_flags[2] = "prioritize"
     monkeypatch.setattr(sys, "argv", paired_flags)
-    if scenario in {"method_drift", "prioritize"}:
+    if scenario in {"method_drift", "extra_result", "prioritize"}:
         with pytest.raises(SystemExit, match="Factory review refused"):
             main()
         assert capsys.readouterr().out == ""
@@ -1818,7 +1825,7 @@ def test_status_compares_complete_retained_lesson_suites(join, tmp_path, monkeyp
         main()
         compared = json.loads(capsys.readouterr().out)
         delta = compared.pop("lesson_comparison")
-        improved = scenario == "fixed"
+        improved = scenario != "remaining"
         assert delta["origin"] == "retained_initial_suite"
         assert delta["ci_verified"] is False
         assert delta["fixed"] == (["test_right.py"] if improved else [])
