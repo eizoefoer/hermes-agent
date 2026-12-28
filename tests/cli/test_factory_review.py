@@ -877,3 +877,106 @@ def test_correction_claim_refuses_missing_changed_or_late_claim_without_writes(
         with pytest.raises(ValueError):
             _correction_claim_action(command, action, pins, bad, follow_up)
         assert _snapshot(command.state_dir) == before
+
+
+@pytest.fixture
+def repair_lesson_draft(command, tmp_path):
+    folder = tmp_path / "lesson"
+    folder.mkdir(mode=0o700)
+    path = folder / "draft.json"
+    draft = dict(author="Example Writer", task_id=json.loads((command.run / "joined.json").read_bytes())["task_id"],
+                 lesson_id="check-zero", focus_tags=["count"], text="Check the zero-input boundary.")
+    path.write_bytes(_encode(draft))
+    path.chmod(0o600)
+    return path, draft
+
+
+@pytest.mark.parametrize("command", ["continuity"], indirect=True)
+def test_factory_status_drafts_lesson_from_pinned_correction(
+    command, correction_claim_case, repair_lesson_draft, tmp_path, monkeypatch, capsys,
+):
+    from hermes_cli import config
+    from hermes_cli.factory_outcome import _lesson_binding, _record_pin
+    from hermes_cli.main import main
+
+    first, pins, claim, _, _ = correction_claim_case
+    path, draft = repair_lesson_draft
+    image = _IMAGE.removeprefix("sha256:")
+    before = _snapshot(tmp_path)
+    baseline = _run(command, "status", **pins, **claim, local_image_sha256=image)
+    assert "lesson_proposal" not in baseline
+
+    monkeypatch.setattr(config, "get_container_exec_info", lambda: None)
+    monkeypatch.setattr(sys, "argv", [
+        "hermes", "factory", "status", "--run", str(command.run), "--state-dir", str(command.state_dir),
+        "--manifest-sha256", command.manifest_sha256, "--expect-sha256", pins["expect_sha256"],
+        "--generated-review-sha256", pins["generated_review_sha256"], "--local-image-sha256", image,
+        "--worker-plan", str(claim["worker_plan"]), "--build-claim", str(claim["build_claim"]),
+        "--build-claim-sha256", claim["build_claim_sha256"],
+        "--lesson-draft", str(path), _digest(path.read_bytes()),
+    ])
+    main()
+    status = json.loads(capsys.readouterr().out)
+    proposal = status.pop("lesson_proposal")
+    assert status == baseline
+    assert proposal["author"] == draft["author"]
+    assert proposal["state"] == "review_required"
+    assert {"verdict", "reviewer", "lesson_review"}.isdisjoint(proposal)
+    lesson = proposal["lesson"]
+    assert {key: lesson[key] for key in ("task_id", "lesson_id", "focus_tags", "text")} == {
+        key: draft[key] for key in ("task_id", "lesson_id", "focus_tags", "text")
+    }
+    assert lesson["tags"] == draft["focus_tags"]
+    failed = _digest((command.run / "initial-tests.log").read_bytes())
+    passed = _digest((command.run / "tests.log").read_bytes())
+    assert (lesson["failed_receipt_sha256"], lesson["passed_receipt_sha256"]) == (failed, passed)
+    provenance = lesson["offline_provenance"]
+    assert provenance["execution_kind"] == "retained_unittest_transcript"
+    assert provenance["generated_review"] == status["generated_review"]
+    assert provenance["generated_review"]["build_lineage"] == first["build_lineage"]
+    assert provenance["correction_receipt_sha256"] == pins["expect_sha256"]
+    assert provenance["changed_slot"] == status["comparison"]["changed_slot"] == "left"
+    assert provenance["tests"] == {"test_example.py": _digest((command.run / "app/test_example.py").read_bytes())}
+    assert provenance["comparison"]["fixed"] == ["test_example.py"]
+
+    # A separate review on a different task can bind this proposal to its assignment.
+    task, instruction = "next-count-task", "Handle empty inputs."
+    review = dict(reviewer="Example Reviewer", task=task, slot="left", path="left.py",
+                  instruction_sha256=_digest(instruction.encode()), proposal_sha256=_record_pin(proposal),
+                  verdict="approve", state="review_required", live_dispatch_authorized=False)
+    pin = _record_pin(review)
+    item = dict(slot="left", paths=["left.py"], instruction=instruction,
+                lesson_proposal=proposal, lesson_review=review, lesson_review_sha256=pin)
+    assert _lesson_binding(item, task, pin)["lesson_proposal_sha256"] == review["proposal_sha256"]
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("command", ["continuity"], indirect=True)
+@pytest.mark.parametrize("defect", ["wrong-task", "approval", "hard-link", "draft-pin", "image",
+                                    "original", "prioritized", "prioritize"])
+def test_lesson_draft_refuses_unverified_or_mutating_requests(
+    command, correction_claim_case, repair_lesson_draft, tmp_path, defect,
+):
+    _, pins, claim, _, _ = correction_claim_case
+    path, draft = repair_lesson_draft
+    if defect == "wrong-task":
+        path.write_bytes(_encode(dict(draft, task_id="unrelated-task")))
+    elif defect == "approval":
+        path.write_bytes(_encode(dict(draft, verdict="approve")))
+    elif defect == "hard-link":
+        os.link(path, path.with_name("alias.json"))
+    options = dict(pins, **claim, local_image_sha256=_IMAGE.removeprefix("sha256:"),
+                   lesson_draft=[str(path), _digest(path.read_bytes())])
+    if defect == "draft-pin":
+        options["lesson_draft"][1] = "0" * 64
+    elif defect == "image":
+        options["local_image_sha256"] = "0" * 64
+    elif defect == "original":
+        options["generated_review_sha256"] = None
+    elif defect == "prioritized":
+        prioritized = _run(command, "prioritize", expect_sha256=pins["expect_sha256"])
+        options["expect_sha256"] = prioritized["receipt_sha256"]
+    before = _snapshot(tmp_path)
+    with pytest.raises(ValueError):
+        _run(command, "prioritize" if defect == "prioritize" else "status", **options)
+    assert _snapshot(tmp_path) == before
