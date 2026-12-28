@@ -11456,6 +11456,11 @@ def _add_factory_arguments(factory_parser):
         "--generated-review-sha256",
         help="Trace a correction to its original generated review in the same private state (status, preview or follow-up)",
     )
+    factory_parser.add_argument(
+        "--lesson-draft", nargs=2, metavar=("FILE", "SHA256"),
+        help="Status only. Return an unapproved repair lesson from a verified correction and a private JSON "
+             "draft (author, task_id, lesson_id, focus_tags, text). Requires both review pins and local image.",
+    )
     factory_parser.add_argument("--local-image-sha256", help="Match both CPU workers to a verified image digest (status, preview or follow-up)")
     factory_parser.add_argument(
         "--page-sha256",

@@ -695,6 +695,55 @@ def _match_inputs(read, outcome, observation, bundle_context=None):
     return digest(_encode([plan, assembly, selection, runtime])), containers
 
 
+def _repair_observation(draft, read, status, manifest_pin):
+    """Project a proposed lesson from the verified correction, never an approval."""
+    from hermes_cli.factory_outcome import _record_pin
+
+    path, pin = draft
+    raw = _read(Path(path), limit=4096, private=True)
+    require(digest(raw) == pin)
+    item = document(raw)
+    require(isinstance(item, dict) and item.keys() == {"author", "task_id", "lesson_id", "focus_tags", "text"})
+    author = item.pop("author")
+    text = item["text"]
+    for value, limit in ((author, 100), (text, 1000)):
+        require(isinstance(value, str) and value.isprintable() and value == value.strip() and 0 < len(value) <= limit)
+    tags = item["focus_tags"]
+    require(len(text.encode()) <= 1024 and isinstance(tags, list) and 1 <= len(tags) <= 12)
+    for label in [item["task_id"], item["lesson_id"], *tags]:
+        require(isinstance(label, str) and len(label) <= 80 and _matches(r"[a-z0-9]+(?:-[a-z0-9]+)*", label))
+    require(len(set(tags)) == len(tags) and item["task_id"] == status["outcome"]["task_id"])
+
+    # compare_correction checked both test exits, method identities, frozen
+    # files and the reviewed source delta. Use only that same cached snapshot.
+    delta = status["comparison"]
+    require(status["phase"] == "review_required" and delta["failed_methods"]
+            and delta["corrected_passed"] and not delta["regressions"])
+    before, after = read("initial-tests.log"), read("tests.log")
+    _check_failure_sections(before.decode().splitlines(), delta["initial_failure_count"])
+    require(after.decode().splitlines()[len(delta["baseline_order"]):-4] in ([], [""]))
+    failed, passed = digest(before), digest(after)
+    fixed = sorted({method.split(".")[0] + ".py" for method in delta["failed_methods"]})
+    joined = document(read("joined.json"))
+    tests = {name: digest(read("app/" + name)) for name in joined["review_plan"]["tests"]["selected"]}
+    require(set(fixed) <= tests.keys() and failed != passed)
+    evidence = dict(
+        draft_sha256=pin, base=joined["base"], context_files_sha256=joined["context_files_sha256"],
+        correction_manifest_sha256=manifest_pin, correction_receipt_sha256=status["receipt_sha256"],
+        generated_review=status["generated_review"], source_review_sha256=delta["source_review_sha256"],
+        changed_slot=delta["changed_slot"], worker_files=status["worker_files"],
+        local_execution=status["local_execution"], tests=tests,
+        execution_kind="retained_unittest_transcript", execution_sha256=passed,
+        initial_exit_sha256=digest(read("initial-tests.exit")), exit_sha256=digest(read("tests.exit")),
+        comparison=dict(previous_execution_sha256=failed, fixed=fixed, regressed=[], still_failing=[]),
+        outcomes_verified_by_ci=False, live_dispatch_authorized=False,
+    )
+    lesson = dict(item, tags=tags, failed_receipt_sha256=failed, passed_receipt_sha256=passed,
+                  offline_provenance=evidence)
+    return dict(scope="offline_factory_repair_observation", state="review_required", author=author,
+                manifest_sha256=_record_pin(evidence), lesson=lesson)
+
+
 def _lesson_delta(control, guided):
     """Recommend human review only for a clean improvement in observed suite exits."""
     slot = guided["outcome"]["lesson"]["slot"]
@@ -750,6 +799,10 @@ def _guided_order(action, result, delta, evidence):
 
 
 def run(args, *, now, expected_generation=None, admission=None):
+    if getattr(args, "lesson_draft", None) is not None:
+        require(args.action == "status" and args.manifest_sha256 and args.expect_sha256
+                and getattr(args, "generated_review_sha256", None) and getattr(args, "local_image_sha256", None)
+                and getattr(args, "compare_control", None) is None and getattr(args, "compare_control_bundle", None) is None)
     control = getattr(args, "compare_control", None)
     bundle = getattr(args, "compare_control_bundle", None)
     claim = getattr(args, "control_build_claim", None)
@@ -986,6 +1039,8 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
                      else comparison["baseline_order"])
         status = dict(result, receipt_sha256=digest(encoded), order=order, **lineage,
                       quota_scope="historical observation only" if result["budget"] else "offline only")
+        if getattr(args, "lesson_draft", None) is not None:
+            status["lesson_proposal"] = _repair_observation(args.lesson_draft, read, status, args.manifest_sha256)
         if match:
             return status, _match_inputs(read, outcome, lineage["observed_test"], bundle_context)
         return status
