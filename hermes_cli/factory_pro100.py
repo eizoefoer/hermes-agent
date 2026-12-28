@@ -128,7 +128,8 @@ class LocalPro100:
         require(self.root == Path(state))
         with _directory(self.root) as parent:
             info = os.fstat(parent)
-            require(info.st_uid == os.geteuid() and not info.st_mode & 0o077)
+            uid = getattr(os, "geteuid", None)
+            require(uid is not None and info.st_uid == uid() and not info.st_mode & 0o077)
             fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
             decision, now = self.observe(clock)
             if held is not None:
