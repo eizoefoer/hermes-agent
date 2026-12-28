@@ -394,6 +394,13 @@ def _build_lineage(args, read, outcome, admission):
             require("resumed_from" not in held and held["reservation"] == claim["reservation"])
             require(held["budget"]["receipt_sha256"] != claim["budget"]["receipt_sha256"])
             require(datetime.fromisoformat(held["assessed_at"]) < datetime.fromisoformat(claim["assessed_at"]))
+    if "policy" in claim["budget"] or (held and "policy" in held["budget"]):
+        from hermes_cli.factory_pro100 import check_record
+
+        check_record(claim, held)
+        require(generation_pin is not None)
+        for worker in outcome["generation"]["workers"].values():
+            require(worker["image"] == "sha256:" + claim["budget"]["local_image_sha256"])
     lineage = dict(claim_sha256=claim_pin, worker_plan_sha256=worker_pin,
                    brief_sha256=joined["brief_sha256"], resumed_from=claim.get("resumed_from"))
     # Earlier claims bind only the worker plan. A transferred join must

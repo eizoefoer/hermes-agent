@@ -1450,7 +1450,7 @@ def test_generated_join_rejects_invalid_suite_without_state_changes(captured_sui
 )
 @pytest.mark.parametrize("scenario", [
     "ok", "budgeted", "wrong_image", "failed_worker", "host_mount", "executable", "profile_drift",
-    "reviewed-lesson", "unreviewed-reference",
+    "reviewed-lesson", "unreviewed-reference", "pro100-ready", "pro100-recovery",
 ])
 def test_operator_local_generation_joins_once_and_verifies_original_workers(directory, join, scenario, monkeypatch):
     from tests.cli.test_factory_review import _local_inspections
@@ -1572,6 +1572,27 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
         checks.clear()
         inputs["lesson_review_sha256"] = lesson["lesson_review_sha256"]
 
+    pro100 = None
+    if scenario in ("pro100-ready", "pro100-recovery"):
+        from hermes_cli.factory_pro100 import LocalPro100
+
+        # Synthetic local observations only; no provider or network access.
+        account_id = "synthetic-pro100-account"
+        current = {"now": NOW, "used": 100 if scenario == "pro100-recovery" else 0}
+
+        def read_usage():
+            bucket = dict(limitId="codex", planType="prolite", secondary=None,
+                          individualLimit=None, normalModelSlug=None, rateLimitReachedType=None,
+                          spendControlReached=False, limitName=None,
+                          primary=dict(windowDurationMins=10080, usedPercent=current["used"],
+                                       resetsAt=int((current["now"] + timedelta(days=1)).timestamp())))
+            return ({"account": {"type": "chatgpt", "planType": "prolite"}},
+                    {"accountId": account_id, "ordinaryUsageAllowed": True,
+                     "rateLimits": bucket, "rateLimitsByLimitId": {"codex": bucket}})
+
+        pro100 = LocalPro100(join.state_dir, _digest(account_id.encode()), image_pin, read_usage)
+        monkeypatch.setattr(private_preview, "_budget_now", lambda: current["now"])
+
     with ThreadPoolExecutor(1) as executor:
         def submit(**options):
             return executor.submit(
@@ -1601,6 +1622,23 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
                 quota=fresh, quota_sha256=_digest(fresh),
             )
             assert capacity.read_bytes() == held
+        elif scenario == "pro100-recovery":
+            held_pins = []
+            operation = submit(pro100=pro100, on_hold=held_pins.append)
+            _request_build(directory, operation, pin, "held")
+            assert operation.result(timeout=5) is None
+            assert not phases and not list(directory.iterdir())
+            capacity = reservation / "capacity.json"
+            held = capacity.read_bytes()
+            assert held_pins == [_digest(held)]
+            assert account_id.encode() not in held
+            current.update(now=NOW + timedelta(days=7), used=0)
+            checks.clear()
+            verdict = private_preview.resume_planned_join(
+                join.state_dir, **inputs, pro100=pro100, expect_sha256=held_pins[0],
+            )
+        elif scenario == "pro100-ready":
+            operation = submit(pro100=pro100)
         elif scenario == "budgeted":
             monkeypatch.setattr(private_preview, "_budget_now", lambda: NOW)
             ready = _json(receipt(account_id="synthetic-plus-account"))
@@ -1612,10 +1650,10 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
                 operation.result(timeout=3)
             assert not reservation.exists() and not list(directory.iterdir()) and not phases
             return
-        if scenario != "reviewed-lesson":
+        if scenario not in ("reviewed-lesson", "pro100-recovery"):
             _request_build(directory, operation, pin, "accepted")
-        if scenario in ("ok", "budgeted", "reviewed-lesson"):
-            if scenario != "reviewed-lesson":
+        if scenario in ("ok", "budgeted", "reviewed-lesson", "pro100-ready", "pro100-recovery"):
+            if scenario not in ("reviewed-lesson", "pro100-recovery"):
                 verdict = operation.result(timeout=5)
             outcome = verdict["outcome"]
             assert verdict["phase"] == "review_required"
@@ -1630,15 +1668,26 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
             receipt_path = review / f"{_digest(artifacts['plan.json'])}.json"
             saved = receipt_path.read_bytes()
             assert _digest(saved) == verdict["receipt_sha256"]
-            if scenario in ("budgeted", "reviewed-lesson"):
-                claim = reservation / ("resume.json" if lesson else "capacity.json")
+            if scenario in ("budgeted", "reviewed-lesson", "pro100-ready", "pro100-recovery"):
+                resumed = scenario in ("reviewed-lesson", "pro100-recovery")
+                claim = reservation / ("resume.json" if resumed else "capacity.json")
                 claim_pin = _digest(claim.read_bytes())
                 if lesson:
                     assert outcome["lesson"] == json.loads(saved)["outcome"]["lesson"] == lesson
                 else:
                     lineage = dict(worker_plan_sha256=pin, claim_sha256=claim_pin,
-                                   brief_sha256=brief_pin, resumed_from=None)
+                                   brief_sha256=brief_pin, resumed_from=held_pins[0] if resumed else None)
+                    if resumed:
+                        lineage["join_inputs_sha256"] = factory_review._join_inputs_sha256(
+                            None, None, inputs["context_sha256"], image_pin,
+                        )
+                        assert lineage["join_inputs_sha256"] == json.loads(held)["budget"]["join_inputs_sha256"]
                     assert verdict["build_lineage"] == json.loads(saved)["build_lineage"] == lineage
+                if pro100 is not None:
+                    assert account_id.encode() not in claim.read_bytes()
+                    assert account_id.encode() not in saved
+                    if resumed:
+                        assert capacity.read_bytes() == held
                 before = _snapshot(reservation)
                 status = _run(evidence, "status", run=generated, state_dir=review,
                               expect_sha256=verdict["receipt_sha256"], worker_plan=generated / "plan",
@@ -1646,7 +1695,7 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
                               lesson_review_sha256=inputs.get("lesson_review_sha256"))
                 assert status == verdict
                 assert _snapshot(reservation) == before
-            else:
+            elif scenario == "ok":
                 assert "build_lineage" not in json.loads(saved)
             expected_phases = ["generate", "prepare", "resume", "readback"]
         else:
@@ -1655,7 +1704,7 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
             assert not list(review.glob("*.json"))
             expected_phases = ["generate"]
 
-        operation = submit()
+        operation = submit(**({"pro100": pro100} if pro100 is not None else {}))
         _request_build(directory, operation, pin, "reserved")
         assert operation.result(timeout=5) is False
         assert phases == expected_phases
