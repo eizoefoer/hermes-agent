@@ -900,7 +900,9 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             require(original == current and len(workers | others) == 4)
             delta = _lesson_delta(plain, dict(result, **lineage))
             lineage["lesson_comparison"] = delta
-            if evidence is None:
+            if evidence is not None:
+                delta["methods_sha256"] = observed.pop("methods_sha256")
+            else:
                 result = _guided_order(action, result, delta, observed["execution_sha256"])
         encoded = _encode(result)
         if result is not old:

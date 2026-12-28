@@ -816,14 +816,14 @@ def _reviewed_lesson_files(files, *, slot="left", defect=None):
     return expected
 
 
-def _bind_generation_plan(files, plan):
+def _bind_generation_plan(files, plan, *, render_reference=True):
     files["plan"] = files["generation/plan.json"] = _json(plan)
     batch = json.loads(files[_BATCH])
     for arm in plan["arms"]:
         worker = arm["slot"]
         result = batch["jobs"][worker]["value"]
         result["plan_sha256"] = _digest(files["plan"])
-        if "reference" in arm:
+        if render_reference and "reference" in arm:
             prompt = files[f"generation/{worker}/prompt.txt"].replace(
                 arm["instruction"].encode(),
                 f'Reference only. Do not reproduce:\n{arm["reference"]}\nTask:\n{arm["instruction"]}'.encode(),
@@ -999,11 +999,8 @@ def _captured_archive_pin(join, tests):
     return _digest(bundle.getvalue())
 
 
-@pytest.fixture
-def staged_test_inputs(join, tmp_path, request):
-    from tests.cli.test_factory_review import _local_inspections
-
-    files = _generation_files(with_initial=False)
+def _staged_test_inputs(join, files, *, context_mode="current"):
+    tmp_path = join.run.parent
     plan = json.loads(files["plan"])
     tests = {"test_left.py": b"assert True\n", "test_right.py": b"assert 1\n"}
     support = {"helper.py": b"VALUE = 1\n"}
@@ -1020,9 +1017,7 @@ def staged_test_inputs(join, tmp_path, request):
     preview_path.write_bytes(_json(preview))
     for arm in plan["arms"]:
         arm["preview_sha256"] = _digest(preview_path.read_bytes())
-    _bind_generation_plan(files, plan)
-    _local_inspections(files, "")
-    context_mode = getattr(request, "param", "current")
+    _bind_generation_plan(files, plan, render_reference=False)
     if context_mode == "legacy":
         assembly.pop("context_files_sha256")
         result.pop("context_files_sha256")
@@ -1044,6 +1039,15 @@ def staged_test_inputs(join, tmp_path, request):
                    additional_selected_test=[(paths["test_right.py"], file_map["test_right.py"])],
                    test_support=[("helper.py", paths["helper.py"])])
     return join, options, tests | support
+
+
+@pytest.fixture
+def staged_test_inputs(join, request):
+    from tests.cli.test_factory_review import _local_inspections
+
+    files = _generation_files(with_initial=False)
+    _local_inspections(files, "")
+    return _staged_test_inputs(join, files, context_mode=getattr(request, "param", "current"))
 
 
 def test_stage_tests_builds_deterministic_original_join_bundle(staged_test_inputs):
@@ -1116,43 +1120,52 @@ def _capture_json(captured):
     return (json.dumps(captured, sort_keys=True) + "\n").encode()
 
 
-@pytest.fixture
-def guided_order(join, tmp_path, request):
-    from tests.cli.test_factory_review import _local_inspections
-
-    control_root = tmp_path / "control"
+def _control_join(join):
+    control_root = join.run.parent / "control"
     control_state = control_root / "state"
     control_state.mkdir(mode=0o700, parents=True)
-    control_join = control_root / "join"
-    copytree(join.run, control_join)
-    control = Namespace(**dict(vars(join), run=control_join, state_dir=control_state))
+    control_run = control_root / "join"
+    copytree(join.run, control_run)
+    return Namespace(**dict(vars(join), run=control_run, state_dir=control_state))
+
+
+def _paired_generation_files(join, *, guided):
+    from tests.cli.test_factory_review import _local_inspections
+
+    files = _generation_files(with_initial=False)
+    if guided:
+        lesson = _reviewed_lesson_files(files)
+        join.lesson_review_sha256 = lesson["lesson_review_sha256"]
+    else:
+        plan = json.loads(files["plan"])
+        arms = [dict(slot=a["slot"], paths=[a["path"]], instruction=a["instruction"]) for a in plan["arms"]]
+        brief = _json(dict(task_id=plan["arms"][0]["task_id"], arms=arms, output_format="function-v1"))
+        files["generation/brief.json"] = brief
+        files["generation/left/generation.stdout"] = b"def left():\n    return 3\n"
+        for arm in plan["arms"]:
+            arm["brief_sha256"] = _digest(brief)
+        _bind_generation_plan(files, plan)
+    _local_inspections(files, "")
+    for slot, digit in zip(("left", "right"), ("3", "4") if guided else ("1", "2"), strict=True):
+        for phase in ("inspect", "after"):
+            path = f"generation/{slot}/generation.{phase}.json"
+            row, = json.loads(files[path])
+            row["Id"] = digit * 64
+            row["Config"]["Hostname"] = row["Id"][:12]
+            files[path] = _json([row])
+    return files
+
+
+@pytest.fixture
+def guided_order(join, tmp_path, request):
+    control = _control_join(join)
     selected = ["test_a.py", "test_b.py", "test_c.py", "test_d.py"]
     tests = {path: b"assert True\n" for path in selected}
     for path, content in tests.items():
         (tmp_path / path).write_bytes(content)
 
     def make_run(args, *, guided, exited):
-        files = _generation_files(with_initial=False)
-        if guided:
-            lesson = _reviewed_lesson_files(files)
-            args.lesson_review_sha256 = lesson["lesson_review_sha256"]
-        else:
-            plan = json.loads(files["plan"])
-            arms = [dict(slot=a["slot"], paths=[a["path"]], instruction=a["instruction"]) for a in plan["arms"]]
-            brief = _json(dict(task_id=plan["arms"][0]["task_id"], arms=arms, output_format="function-v1"))
-            files["generation/brief.json"] = brief
-            files["generation/left/generation.stdout"] = b"def left():\n    return 3\n"
-            for arm in plan["arms"]:
-                arm["brief_sha256"] = _digest(brief)
-            _bind_generation_plan(files, plan)
-        _local_inspections(files, "")
-        for slot, digit in zip(("left", "right"), ("3", "4") if guided else ("1", "2"), strict=True):
-            for phase in ("inspect", "after"):
-                path = f"generation/{slot}/generation.{phase}.json"
-                row, = json.loads(files[path])
-                row["Id"] = digit * 64
-                row["Config"]["Hostname"] = row["Id"][:12]
-                files[path] = _json([row])
+        files = _paired_generation_files(args, guided=guided)
         args = _generated_join(args, files=files, selected_tests=selected)
         reviewed = _run(args)
         archive = _captured_archive_pin(args, tests)
@@ -1710,7 +1723,7 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
         assert phases == expected_phases
 
 
-def _retained_suite_evidence(staged_test_inputs, *, failed):
+def _retained_suite_evidence(staged_test_inputs, *, failed, right_method="test_right"):
     join, options, _ = staged_test_inputs
     bundle = _run(join, "stage-tests", **options)["test_bundle"]
     raw = (join.state_dir / bundle["filename"]).read_bytes()
@@ -1733,10 +1746,11 @@ def _retained_suite_evidence(staged_test_inputs, *, failed):
         f"{_digest(apps[name])}  proj/seed/{name}\n"
         for name in ("test_left.py", "test_right.py")
     ).encode()
+    right_case = f"{right_method} (test_right.Example.{right_method})"
     lines = ["test_left (test_left.Example.test_left) ... ok",
-             "test_right (test_right.Example.test_right) ... " + ("FAIL" if failed else "ok"), ""]
+             right_case + (" ... FAIL" if failed else " ... ok"), ""]
     if failed:
-        lines += ["=" * 70, "FAIL: test_right (test_right.Example.test_right)",
+        lines += ["=" * 70, f"FAIL: {right_case}",
                   "-" * 70, "AssertionError: private synthetic log", ""]
     lines += ["-" * 70, "Ran 2 tests in 0.001s", "",
               "FAILED (failures=1)" if failed else "OK", ""]
@@ -1750,6 +1764,77 @@ def _retained_suite_evidence(staged_test_inputs, *, failed):
         path.write_bytes(data)
     return join, dict(options, test_bundle_sha256=bundle["sha256"],
                       test_evidence=(evidence, _digest(manifest)))
+
+
+@pytest.mark.parametrize("scenario", ["fixed", "remaining", "method_drift", "prioritize"])
+def test_status_compares_complete_retained_lesson_suites(join, tmp_path, monkeypatch, capsys, scenario):
+    from hermes_cli import config
+    from hermes_cli.main import main
+
+    control = _control_join(join)
+    control, baseline = _retained_suite_evidence(
+        _staged_test_inputs(control, _paired_generation_files(control, guided=False)), failed=True,
+    )
+    guided, options = _retained_suite_evidence(
+        _staged_test_inputs(join, _paired_generation_files(join, guided=True)),
+        failed=scenario == "remaining",
+        right_method="test_other" if scenario == "method_drift" else "test_right",
+    )
+    test_file, test_pin = options["additional_selected_test"][0]
+    helper, support_file = options["test_support"][0]
+    export, manifest = options["test_evidence"]
+    control_export, control_manifest = baseline["test_evidence"]
+    status_flags = [
+        "hermes", "factory", "status", "--run", str(guided.run), "--state-dir", str(guided.state_dir),
+        "--join-sha256", guided.join_sha256, "--generation-plan-sha256", guided.generation_plan_sha256,
+        "--expect-sha256", options["expect_sha256"], "--lesson-review-sha256", guided.lesson_review_sha256,
+        "--local-image-sha256", options["local_image_sha256"], "--source-preview", str(options["source_preview"]),
+        "--selected-test-file", str(options["selected_test_file"]),
+        "--selected-test-sha256", options["selected_test_sha256"],
+        "--additional-selected-test", str(test_file), test_pin, "--test-support", helper, str(support_file),
+        "--test-bundle-sha256", options["test_bundle_sha256"], "--test-evidence", str(export), manifest,
+    ]
+    before = _snapshot(tmp_path)
+    monkeypatch.setattr(config, "get_container_exec_info", lambda: None)
+    monkeypatch.setattr(sys, "argv", status_flags)
+    main()
+    standalone = json.loads(capsys.readouterr().out)
+    assert standalone["observed_test"]["test_count"] == 2
+    assert standalone["observed_test"]["failure_count"] == int(scenario == "remaining")
+
+    paired_flags = status_flags + [
+        "--compare-control-bundle", str(control.run), str(control.state_dir), control.join_sha256,
+        control.generation_plan_sha256, baseline["expect_sha256"], str(baseline["source_preview"]),
+        baseline["test_bundle_sha256"], str(control_export), control_manifest,
+    ]
+    if scenario == "prioritize":
+        paired_flags[2] = "prioritize"
+    monkeypatch.setattr(sys, "argv", paired_flags)
+    if scenario in {"method_drift", "prioritize"}:
+        with pytest.raises(SystemExit, match="Factory review refused"):
+            main()
+        assert capsys.readouterr().out == ""
+    else:
+        main()
+        compared = json.loads(capsys.readouterr().out)
+        delta = compared.pop("lesson_comparison")
+        improved = scenario == "fixed"
+        assert delta["origin"] == "retained_initial_suite"
+        assert delta["ci_verified"] is False
+        assert delta["fixed"] == (["test_right.py"] if improved else [])
+        assert delta["regressed"] == []
+        assert delta["still_failing"] == ([] if improved else ["test_right.py"])
+        assert delta["recommendation"] == ("consider_for_review" if improved else "withhold")
+        assert "control_execution_sha256" not in delta
+        observed = compared["observed_test"]
+        assert "execution_sha256" not in observed
+        assert all("exit" not in row and "exit_code" not in row for row in observed["tests"])
+        assert compared["order"] == ["test_left.py", "test_right.py"]
+        assert compared["phase"] == "review_required"
+        assert compared["live_dispatch_authorized"] is False
+        assert compared["outcome"]["tests_executed"] is compared["outcome"]["candidate_executed"] is False
+        assert compared == standalone
+    assert _snapshot(tmp_path) == before
 
 
 @pytest.mark.parametrize("failed", [False, True])
