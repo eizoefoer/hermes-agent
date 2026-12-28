@@ -724,13 +724,12 @@ def _lesson_delta(control, guided):
                 recommendation="consider_for_review" if recommend else "withhold", **evidence)
 
 
-def _guided_order(action, result, delta, execution_pin):
+def _guided_order(action, result, delta, evidence):
     """Reconstruct the pinned review chain before changing only the operator's test order."""
     phase = result["phase"]
     initial = dict(result, phase="review_required")
     for field in ("prioritized_from", "restored_from", "order_evidence_sha256"):
         initial.pop(field, None)
-    evidence = digest(_encode([delta, execution_pin]))
     priority = dict(initial, phase="prioritized", prioritized_from=digest(_encode(initial)),
                     order_evidence_sha256=evidence)
     restored = dict(priority, phase="rolled_back", restored_from=digest(_encode(priority)))
@@ -752,6 +751,11 @@ def run(args, *, now, expected_generation=None, admission=None):
     control = getattr(args, "compare_control", None)
     bundle = getattr(args, "compare_control_bundle", None)
     claim = getattr(args, "control_build_claim", None)
+    reviewed = getattr(args, "reviewed_comparison_sha256", None)
+    if bundle is not None and args.action in {"prioritize", "rollback"}:
+        require(_matches(_SHA256, reviewed))
+    else:
+        require(reviewed is None)
     if control is None and bundle is None:
         require(claim is None)
         return _run_one(args, now=now, expected_generation=expected_generation, admission=admission)
@@ -763,7 +767,7 @@ def run(args, *, now, expected_generation=None, admission=None):
     require(args.action in {"status", "prioritize", "rollback"} and admission is expected_generation is None)
     require(args.lesson_review_sha256 and args.local_image_sha256 and args.generation_plan_sha256)
     if bundle is not None:
-        require(control is None and args.action == "status" and args.test_evidence and args.test_bundle_sha256)
+        require(control is None and args.test_evidence and args.test_bundle_sha256)
         root, state, joined, plan, receipt, preview, archive, export, pin = bundle
         control_inputs = dict(source_preview=Path(preview), test_bundle_sha256=archive, test_evidence=(export, pin))
     else:
@@ -782,7 +786,16 @@ def run(args, *, now, expected_generation=None, admission=None):
         # The two run trees are evidence. Even an otherwise valid guided
         # receipt inside either tree must never be a write target.
         target = args.state_dir.resolve(strict=True)
-        for directory in (args.run, baseline.run):
+        protected = [args.run, baseline.run]
+        if bundle is not None:
+            # Never change a control, a retained export or the original review
+            # under an admitted build. Use a private copy for the review order.
+            protected.append(baseline.state_dir)
+            for item in (args, baseline):
+                protected.append(Path(item.test_evidence[0]))
+                if getattr(item, "build_claim", None) is not None:
+                    protected.append(Path(item.build_claim).parent)
+        for directory in protected:
             source = directory.resolve(strict=True)
             require(not target.is_relative_to(source) and not source.is_relative_to(target))
     plain, (original, workers) = _run_one(baseline, now=now, match=True)
@@ -810,7 +823,7 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
         require(args.action in {"preview", "follow-up"} and evidence is None and not match and paired is None)
         require(_matches(_SHA256, args.page_sha256) and getattr(args, "generated_review_sha256", None) is None)
     if evidence is not None:
-        require(args.action == "status" and (paired is None or paired[0] == "status"))
+        require(args.action == "status")
     if staging or bundle_pin is not None:
         # Reuse every status gate, including any existing held/resumed claim binding.
         from argparse import Namespace
@@ -903,7 +916,8 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             )
         bundle_context = None
         if staging or bundle_pin is not None:
-            require(result["phase"] == "review_required" and result is old)
+            require(result is old and (result["phase"] == "review_required"
+                                       or (paired is not None and result["phase"] in {"prioritized", "rolled_back"})))
             data, details, bundle_context = _test_bundle(args, outcome, read)
             if not staging:
                 require(details["sha256"] == bundle_pin)
@@ -926,8 +940,16 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             lineage["lesson_comparison"] = delta
             if evidence is not None:
                 delta["methods_sha256"] = observed.pop("methods_sha256")
+                # Bind the operator's choice to both initial reviews and the
+                # exact captures. The original receipt stays stable on rollback.
+                initial = result.get("prioritized_from") or digest(_encode(result))
+                order_pin = digest(_encode([delta, initial, observed]))
+                if action != "status":
+                    require(args.reviewed_comparison_sha256 == order_pin)
+                delta["comparison_sha256"] = order_pin
             else:
-                result = _guided_order(action, result, delta, observed["execution_sha256"])
+                order_pin = digest(_encode([delta, observed["execution_sha256"]]))
+            result = _guided_order(action, result, delta, order_pin)
         encoded = _encode(result)
         if result is not old:
             _save(fd, name, raw, encoded)
