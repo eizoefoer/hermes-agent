@@ -55,6 +55,7 @@ def check_record(row, held=None):
 
     budget = row["budget"]
     if "policy" not in budget:
+        require("account_sha256" not in budget and "local_image_sha256" not in budget)
         require(held is None or "policy" not in held["budget"])
         return
     now = datetime.fromisoformat(row["assessed_at"])
@@ -125,7 +126,7 @@ class LocalPro100:
         import fcntl
         from hermes_cli.factory_review import _directory, _read
 
-        require(self.root == Path(state))
+        require(self.root == Path(state) and self.root.is_absolute())
         with _directory(self.root) as parent:
             info = os.fstat(parent)
             uid = getattr(os, "geteuid", None)
@@ -144,12 +145,11 @@ class LocalPro100:
                     names = os.listdir(slot)
                     if not names:  # Pre-budget reservation.
                         continue
-                    def read(key):
-                        return document(_read(Path(key), 65536, parent=slot, private=True))
-
-                    initial = read("capacity.json")
+                    raw = _read(Path("capacity.json"), 65536, parent=slot, private=True)
+                    initial = document(raw)
                     if "resume.json" in names:
-                        row = read("resume.json")
+                        row = document(_read(Path("resume.json"), 65536, parent=slot, private=True))
+                        require(row["resumed_from"] == digest(raw))
                         check_record(row, initial)
                     else:
                         row = initial
@@ -157,7 +157,8 @@ class LocalPro100:
                     prior = row["budget"]
                     if prior.get("policy") == _POLICY and prior["account_sha256"] == self.account_sha256:
                         if prior["decision"] != "hold":
-                            require(now.timestamp() >= prior["next_reset_at"])
+                            require(now.timestamp() >= prior["next_reset_at"]
+                                    and decision["next_reset_at"] > prior["next_reset_at"])
 
             def current():
                 age = clock().timestamp() - now.timestamp()

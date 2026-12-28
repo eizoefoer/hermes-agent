@@ -1677,6 +1677,11 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
                 else:
                     lineage = dict(worker_plan_sha256=pin, claim_sha256=claim_pin,
                                    brief_sha256=brief_pin, resumed_from=held_pins[0] if resumed else None)
+                    if resumed:
+                        lineage["join_inputs_sha256"] = factory_review._join_inputs_sha256(
+                            None, None, inputs["context_sha256"], image_pin,
+                        )
+                        assert lineage["join_inputs_sha256"] == json.loads(held)["budget"]["join_inputs_sha256"]
                     assert verdict["build_lineage"] == json.loads(saved)["build_lineage"] == lineage
                 if pro100 is not None:
                     assert account_id.encode() not in claim.read_bytes()
