@@ -1951,6 +1951,17 @@ def tick(verbose: bool = True, adapters=None, loop=None) -> int:
     try:
         due_jobs = get_due_jobs()
 
+        # The existing tick owns the lock even on an otherwise empty schedule.
+        # This can only queue a reviewed hold. Never launch a worker here.
+        try:
+            from hermes_cli.factory_pro100 import queue_due_rollover
+
+            if queue_due_rollover(_get_hermes_home()):
+                logger.info("Factory capacity hold ready for review")
+        except Exception:
+            # Account and operator exceptions can contain private details.
+            logger.warning("Factory capacity check unavailable")
+
         # Recover accepted scheduled reasoning work before considering new
         # due occurrences.  Script-only jobs are E helpers and never enter
         # this durable reasoning inventory.

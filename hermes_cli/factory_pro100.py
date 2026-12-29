@@ -252,3 +252,166 @@ class LocalPro100:
             os.fsync(parent)
             require(accepted is True and _pin(pin))
             return pin
+
+
+@dataclass(frozen=True)
+class ReviewedRollover:
+    """One release-bound capacity watch. The existing operator supplies its live reader.
+
+    The review covers a single pre-dispatch hold, not a failed or spent run.
+    The queue entry is advisory. Only the ordinary join can claim resume.json.
+    """
+
+    home: Path
+    policy: LocalPro100
+    brief: str
+    plan: str
+    hold: str
+    join_inputs: str
+    owner_review: str
+    expires_at: int
+
+    def _marker(self):
+        require(_pin(_APPROVED_ROLLOVER) and _pin(self.brief))
+        return self.brief + ".ready." + _APPROVED_ROLLOVER
+
+    def _read_marker(self, parent):
+        from hermes_cli.factory_review import _directory
+
+        with _directory(Path(self._marker()), parent=parent) as fd:
+            info = os.fstat(fd)
+            uid = getattr(os, "geteuid", None)
+            require(uid is not None and info.st_uid == uid() and not info.st_mode & 0o077 and not os.listdir(fd))
+            return info
+
+    def _pending(self, parent, *, queued=False):
+        from hermes_cli.factory_review import _directory, _encode, _read
+        from hermes_cli.private_preview import _capacity_record
+
+        p = self.policy
+        p.validate_route(p.root, p.image_sha256, None, None, None, None)
+        require(all(_pin(value) for value in (self.brief, self.plan, self.hold, self.join_inputs, self.owner_review)))
+        info = os.fstat(parent)
+        approval = dict(scope="queue-held-local-join-v1", home=str(self.home), root=str(p.root),
+                        directory=[info.st_dev, info.st_ino], account=p.account_sha256, image=p.image_sha256,
+                        brief=self.brief, plan=self.plan, hold=self.hold, join_inputs=self.join_inputs,
+                        owner_review=self.owner_review, expires_at=self.expires_at)
+        require(_pin(_APPROVED_ROLLOVER) and digest(_encode(approval)) == _APPROVED_ROLLOVER)
+        siblings = [name for name in os.listdir(parent) if name.startswith(self.brief + ".")]
+        expected = {self.brief + ".hold.sha256"}
+        if queued:
+            expected.add(self._marker())
+            self._read_marker(parent)
+        require(set(siblings) == expected)
+        pin = _read(Path(self.brief + ".hold.sha256"), 65, parent=parent, private=True)
+        require(pin == (self.hold + "\n").encode())
+        with _directory(Path(self.brief), parent=parent) as slot:
+            require(os.listdir(slot) == ["capacity.json"])
+            raw = _read(Path("capacity.json"), 65536, parent=slot, private=True)
+            require(digest(raw) == self.hold)
+            row = document(raw)
+            then = datetime.fromisoformat(row["assessed_at"])
+            budget = row["budget"]
+            require(budget["decision"] == "hold" and budget["policy"] == _POLICY
+                    and budget["account_sha256"] == p.account_sha256 and budget["local_image_sha256"] == p.image_sha256
+                    and budget["join_inputs_sha256"] == self.join_inputs)
+            check_record(row)
+            require(raw == _encode(_capacity_record(slot, self.brief, self.plan, budget, then)))
+            return row
+
+    def _queue(self):
+        """Create a wake-up hint only. It cannot attest usage or authorize a claim."""
+        from hermes_cli.factory_review import _directory
+        from hermes_cli.private_preview import _budget_now
+
+        p = self.policy
+        name = self._marker()
+        with p._locked_root(p.root) as (parent, info):
+            if name in os.listdir(parent):
+                self._read_marker(parent)
+                return False
+            hold = self._pending(parent)
+            reset = hold["budget"]["next_reset_at"]
+            require(reset < self.expires_at <= reset + _MINUTES * 60)
+            if not reset <= _budget_now().timestamp() < self.expires_at:
+                return False
+
+        # Recheck the account, image, original week, other claims and
+        # weekly floor under the same exclusive lock used for actual joins.
+        with p.reserve(p.root, self.brief, _budget_now, held=hold) as (_, _, current):
+            with _directory(p.root) as parent:
+                require(os.path.samestat(info, os.fstat(parent)))
+                if name in os.listdir(parent):
+                    self._read_marker(parent)
+                    return False
+                require(self._pending(parent) == hold and current() and _budget_now().timestamp() < self.expires_at)
+                # One no-replace directory entry. No partial payload, staged
+                # hard link or serialized account permission to trust on restart.
+                os.mkdir(name, 0o700, dir_fd=parent)
+                os.fsync(parent)
+                return True
+
+
+# Only a reviewed operator release can supply both the trusted live reader
+# and the independent approval. Neither is sourced from cron jobs or receipts.
+_APPROVED_ROLLOVER: str | None = None
+_ROLLOVER: ReviewedRollover | None = None
+
+
+def bind_reviewed_rollover(watch: ReviewedRollover):
+    """Bind at operator startup in the scheduler and resume processes.
+
+    Only the release can pin a binding. Reopening a queued hold after restart
+    uses the same sealed release and original reservation, never a new offer.
+    """
+    global _ROLLOVER
+    require(_ROLLOVER is None and _pin(_APPROVED_ROLLOVER) and _pin(watch.brief))
+    require(type(watch.expires_at) is int and watch.home.is_absolute()
+            and watch.home.resolve(strict=True) == watch.home)
+    with watch.policy._locked_root(watch.policy.root) as (parent, _):
+        queued = watch._marker() in os.listdir(parent)
+        watch._pending(parent, queued=queued)
+    _ROLLOVER = watch
+
+
+_next_check = 0.0
+
+
+def queue_due_rollover(home):
+    global _next_check
+    watch = _ROLLOVER
+    if watch is None or not _pin(_APPROVED_ROLLOVER) or watch.home != home:
+        return False
+    require(home.is_absolute() and home.resolve(strict=True) == home)
+    if time.monotonic() < _next_check:
+        return False
+    try:
+        return watch._queue()
+    except Exception:
+        # No tight loop on account, clock or filesystem failures.
+        _next_check = time.monotonic() + 900
+        raise
+
+
+def verify_queued_resume(parent, policy, brief, hold, now):
+    """Only the queued route requires a hint. The fresh reservation is mandatory."""
+    from hermes_cli.factory_review import _read
+
+    watch = _ROLLOVER
+    require(watch is not None and watch.brief == brief and watch.policy is policy)
+    require(watch._pending(parent, queued=True) == hold)
+    reset = hold["budget"]["next_reset_at"]
+    require(reset <= now.timestamp() < watch.expires_at <= reset + _MINUTES * 60)
+    marker = watch._read_marker(parent)
+    approval = _APPROVED_ROLLOVER
+
+    def still_ready():
+        from hermes_cli.private_preview import _budget_now
+
+        return (_ROLLOVER is watch and _APPROVED_ROLLOVER == approval
+                and _budget_now().timestamp() < watch.expires_at
+                and os.path.samestat(marker, watch._read_marker(parent))
+                and _read(Path(brief + ".hold.sha256"), 65, parent=parent, private=True)
+                == (watch.hold + "\n").encode())
+
+    return still_ready
