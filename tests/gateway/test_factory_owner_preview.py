@@ -1,5 +1,6 @@
 """The extension must not send via a command string or a session snapshot alone."""
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -159,8 +160,8 @@ async def test_operator_plugin_dispatches_native_owner_commands(monkeypatch, tmp
     bot.get_updates.assert_not_called()
 
 
-def _registered_preview(action):
-    ctx = NS()
+def _registered_preview(action, *, released=False):
+    ctx = NS(register_rpc=Mock()) if released else NS()
     bindings = {}
     ctx.register_command = lambda name, handler, **kwargs: bindings.update(command=handler, **kwargs) or True
     ctx.register_hook = lambda name, hook: bindings.update(observe=hook)
@@ -310,6 +311,62 @@ def _protected_reply(send):
     assert message["protect_content"] is True
     assert message["link_preview_options"].is_disabled is True
     return message["text"]
+
+
+@pytest.mark.asyncio
+async def test_owner_menu_binds_private_review_and_omits_drift(monkeypatch, tmp_path):
+    if not hasattr(os, "geteuid") or not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("requires POSIX file ownership checks")
+    import telegram
+
+    monkeypatch.setattr(telegram, "LinkPreviewOptions", NS)
+    monkeypatch.setattr(plugin, "__file__", str(tmp_path / "__init__.py"))
+    monkeypatch.setattr(plugin, "_validated_result", lambda *, released: (42, 56, "fixture", "a" * 64))
+    policy = tmp_path / "result.json"
+    policy.write_bytes(b"fixture")
+    policy.chmod(0o400)
+    path = tmp_path / "review.json"
+    record = dict(result_sha256=hashlib.sha256(policy.read_bytes()).hexdigest(),
+                  status_sha256="f" * 64, rejections=[3, 1], matched_cases=16,
+                  lesson="inline-restricted-arithmetic", selection="rolled_back")
+
+    def write(**changes):
+        path.unlink(missing_ok=True)
+        path.write_text(json.dumps(dict(record, **changes), sort_keys=True) + "\n", encoding="ascii")
+        path.chmod(0o400)
+
+    write()
+    bindings, bot, event = _registered_preview("", released=True)
+    bot.send_message = AsyncMock(side_effect=lambda **kw: NS(
+        chat=NS(type="private", id=42), text=kw["text"], message_id=80, has_protected_content=True))
+
+    async def menu(number):
+        event.text = event.raw_message.text = "/factory_preview"
+        event.raw_message.message_id = number
+        event.message_id = event.source.message_id = str(number)
+        bindings["observe"](event=event)
+        await bindings["command"]("", source=event.source, platform="telegram")
+
+    event.source.chat_id = "43"
+    await menu(7)
+    bot.send_message.assert_not_awaited()
+    event.source.chat_id = "42"
+    await menu(8)
+    await menu(8)
+    text = _protected_reply(bot.send_message)
+    assert "3 and 1 source issues" in text and "matched all 16 cases" in text
+    assert "withdrawn" in text and record["status_sha256"] not in text
+    bot.send_message.reset_mock()
+    write(matched_cases=17)
+    await menu(9)
+    plain = _protected_reply(bot.send_message)
+    assert "Private preview. fixture" in plain and "Review:" not in plain
+    for invalid in (dict(result_sha256="0" * 64), dict(rejections=[True, 1]),
+                    dict(selection="active"), dict(extra="private")):
+        write(**invalid)
+        assert plugin._owner_review() is None
+    path.unlink()
+    assert plugin._owner_review() is None
 
 
 @pytest.fixture
