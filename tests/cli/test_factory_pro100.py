@@ -135,3 +135,80 @@ def test_pro100_requires_budgeted_root_before_offer(builds):
         with _policy(builds).reserve(builds, "b" * 64, lambda: NOW):
             pytest.fail("mixed accounting roots")
     assert unmetered.is_dir()
+
+
+def test_pro100_reviewed_follow_up_claim_is_exact_and_spent(builds, monkeypatch):
+    from hermes_cli import factory_pro100, private_preview
+    from hermes_cli.factory_review import _encode
+
+    reading = _reading()
+    primary = reading[1]["rateLimits"]["primary"]
+    policy = _policy(builds, lambda: reading)
+    monkeypatch.setattr(private_preview, "_budget_now", lambda: NOW)
+    parent, parent_plan, child, child_plan, review, third, third_plan = (
+        char * 64 for char in "bcdef01"
+    )
+    with policy.reserve(builds, parent, private_preview._budget_now) as (budget, now, _):
+        accepted, parent_pin = _reserve_planned_build(
+            builds, parent, plan_pin=parent_plan, budget=budget, now=now, admission_left=None,
+        )
+    assert accepted
+    parent_record = builds / parent / "capacity.json"
+    assert parent_pin == sha256(parent_record.read_bytes()).hexdigest()
+
+    def pin_follow_up(brief, plan):
+        root = builds.stat()
+        scope = dict(scope="one-local-follow-up-v1", root=str(builds),
+                     directory=[root.st_dev, root.st_ino], account_sha256=policy.account_sha256,
+                     local_image_sha256=policy.image_sha256, resets_at=budget["next_reset_at"],
+                     parent_brief=parent, parent_claim_sha256=parent_pin, brief=brief, plan=plan,
+                     review_sha256=review)
+        monkeypatch.setattr(factory_pro100, "_APPROVED_FOLLOW_UP", sha256(_encode(scope)).hexdigest())
+
+    def claim(brief=child, plan=child_plan, review_pin=review, admission_left=lambda: True):
+        return policy.claim_reviewed_follow_up(
+            builds, parent_brief=parent, brief=brief, plan=plan, review_sha256=review_pin,
+            admission_left=admission_left,
+        )
+
+    assert factory_pro100._APPROVED_FOLLOW_UP is None
+    with pytest.raises(ValueError):
+        claim()
+    pin_follow_up(child, child_plan)
+    for mismatch in ({"brief": third}, {"plan": third_plan}, {"review_pin": third}):
+        with pytest.raises(ValueError):
+            claim(**mismatch)
+    for used in (75, 80, 100):
+        primary["usedPercent"] = used
+        with pytest.raises(ValueError):
+            claim()
+    primary["usedPercent"] = 4
+    primary["resetsAt"] += 1
+    with pytest.raises(ValueError):
+        claim()
+    primary["resetsAt"] -= 1
+    with pytest.raises(ValueError):
+        claim(admission_left=lambda: False)
+
+    def expired():
+        raise TimeoutError("build admission expired")
+
+    with pytest.raises(TimeoutError, match="build admission expired"):
+        claim(admission_left=expired)
+    assert set(builds.iterdir()) == {parent_record.parent}
+
+    def overlapping_claim():
+        with pytest.raises(BlockingIOError):
+            claim()
+        return True
+
+    child_pin = claim(admission_left=overlapping_claim)
+    assert parent_pin == sha256(parent_record.read_bytes()).hexdigest()
+    child_record = builds / child / "capacity.json"
+    assert child_pin == sha256(child_record.read_bytes()).hexdigest()
+    with pytest.raises(ValueError):
+        claim()
+    pin_follow_up(third, third_plan)
+    with pytest.raises(ValueError):
+        claim(brief=third, plan=third_plan)
+    assert set(builds.glob("*/capacity.json")) == {parent_record, child_record}
