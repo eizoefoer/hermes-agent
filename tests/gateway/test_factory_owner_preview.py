@@ -547,6 +547,83 @@ async def test_owner_menu_binds_private_review_and_omits_drift(monkeypatch, tmp_
     assert plugin._owner_review() is None
 
 
+@pytest.mark.asyncio
+async def test_owner_menu_comparison_outcome_is_private_and_bound(monkeypatch, tmp_path):
+    if not hasattr(os, "geteuid") or not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("requires POSIX file ownership checks")
+    import telegram
+
+    monkeypatch.setattr(telegram, "LinkPreviewOptions", NS)
+    monkeypatch.setattr(plugin, "__file__", str(tmp_path / "__init__.py"))
+    monkeypatch.setattr(plugin, "_validated_result", lambda *, released: (42, 56, "fixture", "a" * 64))
+    policy = tmp_path / "result.json"
+    policy.write_bytes(b"fixture")
+    policy.chmod(0o400)
+    path = tmp_path / "review.json"
+    record = dict(result_sha256=hashlib.sha256(policy.read_bytes()).hexdigest(),
+                  status_sha256="f" * 64, source_admissions=[1, 2], browser_cases=128,
+                  guided=False, selection="rolled_back")
+
+    def write(row):
+        path.unlink(missing_ok=True)
+        path.write_text(json.dumps(row, sort_keys=True) + "\n", encoding="ascii")
+        path.chmod(0o400)
+
+    write(record)
+    bindings, bot, event = _registered_preview("", released=True)
+    bot.send_message = AsyncMock(side_effect=lambda **kw: NS(
+        chat=NS(type="private", id=42), text=kw["text"], message_id=80, has_protected_content=True))
+
+    async def menu(number):
+        event.text = event.raw_message.text = "/factory_preview"
+        event.raw_message.message_id = number
+        event.message_id = event.source.message_id = str(number)
+        bindings["observe"](event=event)
+        await bindings["command"]("", source=event.source, platform="telegram")
+
+    event.source.chat_id = "43"
+    await menu(7)
+    bot.send_message.assert_not_awaited()
+    event.source.chat_id = "42"
+    await menu(8)
+    text = _protected_reply(bot.send_message)
+    assert all(value in text for value in ("2/2 this build", "1/2 earlier", "128"))
+    assert "browser" in text.lower()
+    assert not any(claim in text.lower() for claim in ("hint applied", "hints applied", "caused", "because"))
+    assert all(secret not in text for secret in (record["result_sha256"], record["status_sha256"],
+                                                   "source_admissions", "browser_cases"))
+
+    for changes in (
+        {"result_sha256": "0" * 64}, {"status_sha256": "not-a-digest"},
+        {"source_admissions": [True, 2]}, {"source_admissions": [1, 3]},
+        {"source_admissions": [1, 2, 2]}, {"source_admissions": [-1, 1]}, {"browser_cases": True},
+        {"browser_cases": 0}, {"browser_cases": 100001},
+        {"guided": 0}, {"guided": True}, {"selection": "active"},
+        {"rejections": [3, 1]},
+    ):
+        write(dict(record, **changes))
+        assert plugin._owner_review() is None
+    missing = dict(record)
+    del missing["guided"]
+    write(missing)
+    assert plugin._owner_review() is None
+
+    path.unlink()
+    path.write_bytes(b"[" * 1024)
+    path.chmod(0o400)
+    assert plugin._owner_review() is None
+    write(dict(record, browser_cases=129))
+    bot.send_message.reset_mock()
+    await menu(9)
+    plain = _protected_reply(bot.send_message)
+    assert "Private preview. fixture" in plain and "first source review" not in plain
+    write(record)
+    policy.chmod(0o600)
+    policy.write_bytes(b"different fixture")
+    policy.chmod(0o400)
+    assert plugin._owner_review() is None
+
+
 @pytest.fixture
 def owner_feedback_preview(monkeypatch, tmp_path, caplog):
     if not hasattr(os, "geteuid") or not hasattr(os, "O_NOFOLLOW"):
