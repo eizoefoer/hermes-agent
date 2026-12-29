@@ -49,11 +49,11 @@ _UNCERTAIN = (
 )
 
 
-def _private_bytes(path, *, mode=None, limit=1024):
+def _private_bytes(path, *, mode=None, limit=1024, parent=None):
     effective_uid = getattr(os, "geteuid", None)
     if effective_uid is None or not hasattr(os, "O_NOFOLLOW"):
         raise RuntimeError("Private result delivery requires local file ownership checks.")
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent), "rb") as stream:
         info = os.fstat(stream.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit
                 or info.st_uid != effective_uid() or info.st_mode & 0o077
@@ -283,49 +283,122 @@ def _feedback_draft(binding, request, *, released=False):
     owner, bot, destination, brief = _validated_result(released=released)
     if (owner, bot, destination) != binding:
         raise ValueError("Preview changed.")
-    home = Path(__file__).parent.resolve(strict=True).parents[1]
-    directory = home / "factory-feedback"
-    uid = getattr(os, "geteuid")()
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as stack:
-        def private_dir(path, *, parent_fd=None):
-            fd = os.open(path, flags, dir_fd=parent_fd)
-            stack.callback(os.close, fd)
-            info = os.fstat(fd)
-            if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
-                raise ValueError("Expected a private directory.")
-            return fd
-
-        parent = private_dir(home)
-        try:
-            os.mkdir(directory.name, mode=0o700, dir_fd=parent)
-        except FileExistsError:
-            pass
-        else:
-            os.fsync(parent)
-        fd = private_dir(directory.name, parent_fd=parent)
+        fd = _draft_directory(stack, "factory-feedback", create=True)
         draft = dict(brief_sha256=brief, request=request, state="review_required", live_dispatch_authorized=False)
         name = brief + ".json"
-        temp = ".draft-" + secrets.token_hex(16)
-        handle = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        return _save_draft(fd, name, (json.dumps(draft, sort_keys=True) + "\n").encode())
+
+
+def _draft_directory(stack, folder, *, create):
+    home = Path(__file__).parent.resolve(strict=True).parents[1]
+    directory = home / folder
+    uid = getattr(os, "geteuid")()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def private_dir(path, *, parent_fd=None):
+        fd = os.open(path, flags, dir_fd=parent_fd)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("Expected a private directory.")
+        return fd
+
+    parent = private_dir(home)
+    if not create:
+        return private_dir(directory.name, parent_fd=parent)
+    try:
+        os.mkdir(directory.name, mode=0o700, dir_fd=parent)
+    except FileExistsError:
+        pass
+    else:
+        os.fsync(parent)
+    return private_dir(directory.name, parent_fd=parent)
+
+
+def _save_draft(fd, name, data):
+    temp = ".draft-" + secrets.token_hex(16)
+    handle = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    try:
+        with os.fdopen(handle, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
         try:
-            with os.fdopen(handle, "wb") as out:
-                out.write((json.dumps(draft, sort_keys=True) + "\n").encode())
-                out.flush()
-                os.fsync(out.fileno())
-            try:
-                os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-            except FileExistsError:
-                # Never follow a link or replace an existing request.
-                prior = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if (not stat.S_ISREG(prior.st_mode) or prior.st_nlink != 1 or prior.st_uid != uid
-                        or stat.S_IMODE(prior.st_mode) != 0o600):
-                    raise ValueError("Unsafe feedback destination.")
-                return False
-        finally:
-            os.unlink(temp, dir_fd=fd)
-        os.fsync(fd)
-        return True
+            os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+        except FileExistsError:
+            # Never follow a link or replace an existing request.
+            prior = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if (not stat.S_ISREG(prior.st_mode) or prior.st_nlink != 1 or prior.st_uid != os.fstat(fd).st_uid
+                    or stat.S_IMODE(prior.st_mode) != 0o600):
+                raise ValueError("Unsafe feedback destination.")
+            return False
+    finally:
+        os.unlink(temp, dir_fd=fd)
+    os.fsync(fd)
+    return True
+
+
+_INTAKE_HELP = (
+    "New task: /factory_preview feedback New(task-name) Describe one visible outcome.\n"
+    "Check: /factory_preview feedback Status(task-name)\n"
+    "Use a unique lowercase name (letters, digits, hyphens, up to 32 characters). "
+    "No secrets or personal details. A brief only requests review."
+)
+
+
+def _intake_reply(owner, bot, request, message_id, sent_at):
+    """Independent of the displayed preview. Message content stays inert."""
+    match = re.fullmatch(r"(New|Status)\(([a-z][a-z0-9-]{0,31})\)(?: ([A-Za-z].*))?", request)
+    if not match:
+        return _INTAKE_HELP
+    action, task, goal = match.groups()
+    create = action == "New"
+    if create != bool(goal):
+        return _INTAKE_HELP
+    identity = hashlib.sha256(f"factory-intake-v1:{owner}:{bot}:{task}".encode()).hexdigest()
+    name = identity + ".json"
+
+    def encode(text, number, timestamp):
+        if (type(number) is not int or number <= 0 or type(timestamp) is not float or timestamp <= 0
+                or not isinstance(text, str) or not re.fullmatch(r"[A-Za-z].*", text)
+                or not is_preview_feedback(f"/factory_preview feedback New({task}) {text}")):
+            raise ValueError("Invalid intake")
+        record = dict(task_id=task, intake_sha256=identity, goal=text, message_id=number,
+                      received_at=timestamp, state="review_required", live_dispatch_authorized=False)
+        return (json.dumps(record, sort_keys=True, allow_nan=False) + "\n").encode()
+
+    with ExitStack() as stack:
+        try:
+            fd = _draft_directory(stack, "factory-intake", create=create)
+            if create:
+                # Publish from an unnamed inode. A crash cannot strand a
+                # second staging link that private receipt checks must reject.
+                data = encode(goal, message_id, sent_at)
+                flags = os.O_WRONLY | getattr(os, "O_TMPFILE", 0)
+                with os.fdopen(os.open(".", flags, 0o600, dir_fd=fd), "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    try:
+                        os.link(f"/proc/self/fd/{stream.fileno()}", name, dst_dir_fd=fd, follow_symlinks=True)
+                    except FileExistsError:
+                        pass
+                    os.fsync(fd)
+            raw = _private_bytes(name, parent=fd, mode=0o600)
+        except FileNotFoundError:
+            if create:
+                raise
+            return f"No intake found for {task}."
+        row = json.loads(raw)
+        if raw != encode(row["goal"], row["message_id"], row["received_at"]):
+            raise ValueError("Mismatched intake")
+        if create and row["goal"] != goal:
+            return f"Task {task} already exists. Nothing replaced. Choose another name."
+        return (f"Task {task} — saved for review. No build started.\n"
+                f"Brief SHA-256: {hashlib.sha256(raw).hexdigest()}\n"
+                "Next: review scope and worker plan. Execution requires separate approval and capacity.\n"
+                f"/factory_preview feedback Status({task})")
 
 
 async def _request_build(sent_at):
@@ -611,6 +684,11 @@ def register(ctx):
                     reply = ("Send /factory_preview feedback followed by one short change for this preview "
                              "(up to 240 characters). Use plain English without secrets or personal details. "
                              "Normal chat processing applies. The first request is saved for review. No build starts.")
+                elif args.startswith(("feedback New(", "feedback Status(")):
+                    try:
+                        reply = _intake_reply(owner, bot_id, args.partition(" ")[2], last_id, sent_at)
+                    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                        reply = "Task intake unconfirmed. Check status before submitting again."
                 elif _feedback_draft(
                     (owner, bot_id, destination), args.partition(" ")[2],
                     **({"released": True} if released else {}),
@@ -639,7 +717,7 @@ def register(ctx):
             if action == "":
                 reply = ("Private preview. " + destination + "\n\n"
                          "/factory_preview result — open this preview\n"
-                         "/factory_preview feedback — suggest a change for review")
+                         "/factory_preview feedback — suggest a change for review\n\n" + _INTAKE_HELP)
                 if review is not None and _owner_review() == review:
                     reply += "\n\n" + review[1]
                 if invocations is not None and _invocation_summary(lesson) == invocations:
