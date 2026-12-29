@@ -962,22 +962,14 @@ def _lesson_step(action, old, sample, approval):
                   eligible=not any(comparison["findings"].values()))
     if phase == "proposed":
         return shadow
-    active = dict(shadow, phase="active", approved_review_order_sha256=digest(_encode(shadow)))
-    withdrawn = dict(active, phase="rolled_back", restored_from=digest(_encode(active)))
-    require(_encode(old) == _encode({"shadow": shadow, "active": active, "rolled_back": withdrawn}[phase]))
-    require(phase == "shadow" or shadow["eligible"])
-    if action == "promote":
-        require(phase == "shadow" and shadow["eligible"] and sample == comparison
-                and approval == active["approved_review_order_sha256"])
-        return active
-    if action == "rollback":
-        require(phase == "active")
-        return withdrawn
+    from gateway.factory_pilot import review_order_transition
+
     if action == "apply":
         require(phase == "active" and distinct(sample, origin) and distinct(sample, comparison))
-    else:
-        require(action == "status")
-    return old
+        return review_order_transition(shadow, old, "status")
+    if action == "promote":
+        require(sample == comparison)
+    return review_order_transition(shadow, old, action, approval)
 
 
 def _review_lesson(args, result, lineage, read, uid):
