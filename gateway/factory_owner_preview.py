@@ -347,6 +347,38 @@ _INTAKE_HELP = (
 )
 
 
+def _publish_intake(parent, identity, data):
+    import errno
+
+    try:
+        os.stat(identity, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        return  # The caller verifies the existing receipt before replying.
+
+    stage = ".intake-" + secrets.token_hex(16)
+    name = identity + ".json"
+    os.mkdir(stage, mode=0o700, dir_fd=parent)
+    fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        with os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd), "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.fsync(fd)
+        try:
+            os.rename(stage, identity, src_dir_fd=parent, dst_dir_fd=parent)
+        except OSError as exc:
+            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
+            os.unlink(name, dir_fd=fd)
+            os.rmdir(stage, dir_fd=parent)
+        os.fsync(parent)
+    finally:
+        os.close(fd)
+
+
 def _intake_reply(owner, bot, request, message_id, sent_at):
     """Independent of the displayed preview. Message content stays inert."""
     match = re.fullmatch(r"(New|Status)\(([a-z][a-z0-9-]{0,31})\)(?: ([A-Za-z].*))?", request)
@@ -372,20 +404,16 @@ def _intake_reply(owner, bot, request, message_id, sent_at):
         try:
             fd = _draft_directory(stack, "factory-intake", create=create)
             if create:
-                # Publish from an unnamed inode. A crash cannot strand a
-                # second staging link that private receipt checks must reject.
-                data = encode(goal, message_id, sent_at)
-                flags = os.O_WRONLY | getattr(os, "O_TMPFILE", 0)
-                with os.fdopen(os.open(".", flags, 0o600, dir_fd=fd), "wb") as stream:
-                    stream.write(data)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                    try:
-                        os.link(f"/proc/self/fd/{stream.fileno()}", name, dst_dir_fd=fd, follow_symlinks=True)
-                    except FileExistsError:
-                        pass
-                    os.fsync(fd)
-            raw = _private_bytes(name, parent=fd, mode=0o600)
+                # A completed task directory is never empty. Concurrent
+                # publishers cannot replace it, even across a process crash.
+                _publish_intake(fd, identity, encode(goal, message_id, sent_at))
+            folder = os.open(identity, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            stack.callback(os.close, folder)
+            info = os.fstat(folder)
+            if (info.st_uid != os.fstat(fd).st_uid or stat.S_IMODE(info.st_mode) != 0o700
+                    or os.listdir(folder) != [name]):
+                raise ValueError("Invalid task directory")
+            raw = _private_bytes(name, parent=folder, mode=0o600)
         except FileNotFoundError:
             if create:
                 raise

@@ -1036,7 +1036,9 @@ async def test_named_intake_is_private_immutable_and_separate(owner_feedback_pre
     assert not root.exists()
     goal = "Show a running total."
     reply = await command("New(sample) " + goal, 9)
-    record, = root.iterdir()
+    task, = root.iterdir()
+    record, = task.iterdir()
+    assert task.name == record.stem and stat.S_IMODE(task.stat().st_mode) == 0o700
     raw = record.read_bytes()
     data = json.loads(raw)
     assert data["task_id"] == "sample" and data["message_id"] == 9 and data["goal"] == goal
