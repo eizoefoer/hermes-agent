@@ -96,11 +96,24 @@ def _owner_review():
         row = json.loads(raw)
         if not isinstance(row, dict) or raw != (json.dumps(row, sort_keys=True) + "\n").encode("ascii"):
             return None
-        if (set(row) != {"result_sha256", "status_sha256", "rejections", "matched_cases", "lesson", "selection"}
-                or row["result_sha256"] != hashlib.sha256(policy).hexdigest()
-                or not isinstance(row["status_sha256"], str)
+        if (row.get("result_sha256") != hashlib.sha256(policy).hexdigest()
+                or not isinstance(row.get("status_sha256"), str)
                 or not re.fullmatch("[0-9a-f]{64}", row["status_sha256"])
-                or row["lesson"] != "inline-restricted-arithmetic" or row["selection"] != "rolled_back"):
+                or row.get("selection") != "rolled_back"):
+            return None
+        if set(row) == {"result_sha256", "status_sha256", "source_admissions", "browser_cases", "guided", "selection"}:
+            admissions, cases = row["source_admissions"], row["browser_cases"]
+            if (not isinstance(admissions, list) or len(admissions) != 2
+                    or any(type(n) is not int or not 0 <= n <= 2 for n in admissions)
+                    or type(cases) is not int or not 1 <= cases <= 100000 or row["guided"] is not False):
+                return None
+            return hashlib.sha256(raw).digest(), (
+                f"Drafts passing first source review: {admissions[1]}/2 this build, {admissions[0]}/2 earlier.\n"
+                f"Browser checks passed: {cases:,}. No hint was applied. "
+                "These results alone cannot show whether a lesson helped."
+            )
+        if (set(row) != {"result_sha256", "status_sha256", "rejections", "matched_cases", "lesson", "selection"}
+                or row["lesson"] != "inline-restricted-arithmetic"):
             return None
         counts, matched = row["rejections"], row["matched_cases"]
         if (not isinstance(counts, list) or len(counts) != 2
