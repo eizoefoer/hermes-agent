@@ -60,13 +60,16 @@ def _private_bytes(path, *, mode=None):
         return stream.read(1025)
 
 
-def _validated_result():
-    record = json.loads(_private_bytes(Path(__file__).with_name("result.json")))
+def _validated_result(*, released=False):
+    raw = _private_bytes(Path(__file__).with_name("result.json"), mode=0o400 if released else None)
+    record = json.loads(raw)
     if set(record) != {"owner_id", "bot_id", "brief_sha256", "url"}:
         raise ValueError("Unexpected receipt fields.")
     owner, bot = record["owner_id"], record["bot_id"]
     if (type(owner) is not int or type(bot) is not int or min(owner, bot) <= 0 or bot == owner
-            or not matches_private_result(bytes.fromhex(record["brief_sha256"]), record["url"])):
+            or not (((not released or hashlib.sha256(raw).hexdigest() == "da91385bed92be1a59e5a004acff27f7b8edfa621ce54911c2aa88ac59b92e04")
+                     and matches_private_result(bytes.fromhex(record["brief_sha256"]), record["url"]))
+                    or (released and hashlib.sha256(raw).hexdigest() == "e1aa8ebd48c7d70b3493f5a892f78b847f38fc1432331d565bef8bb9cd71689f"))):
         raise ValueError("Unverified Factory destination.")
     return owner, bot, record["url"], bytes.fromhex(record["brief_sha256"]).hex()
 
@@ -75,9 +78,9 @@ def _read_result():
     return _validated_result()[:3]
 
 
-def _feedback_draft(binding, request):
+def _feedback_draft(binding, request, *, released=False):
     """Keep one private, immutable request per reviewed brief. Never run it."""
-    owner, bot, destination, brief = _validated_result()
+    owner, bot, destination, brief = _validated_result(released=released)
     if (owner, bot, destination) != binding:
         raise ValueError("Preview changed.")
     home = Path(__file__).parent.resolve(strict=True).parents[1]
@@ -187,8 +190,112 @@ def _direct_bot(source, owner, expected_bot):
     return bot if bot.id == expected_bot else None
 
 
+# Release template. Inserted into the owner plugin only for a reviewed revision.
+def _register_return(ctx, binding):
+    """One foreground operator handoff. Loading the plugin never sends anything."""
+    expected = "16a99f66bab8e891b740c0886e9e4e1c8a55886bb1d099994688ff87fb4a3163"
+    owner, bot_id, destination = binding
+    home = Path(__file__).resolve(strict=True).parents[2]
+    feedback = home / "factory-feedback"
+    directory = home / "factory-return"
+
+    def private(path):
+        effective_uid = getattr(os, "geteuid", None)
+        if effective_uid is None:
+            return False
+        info = path.lstat()
+        return (path.resolve(strict=True) == path and stat.S_ISDIR(info.st_mode)
+                and stat.S_IMODE(info.st_mode) == 0o700 and info.st_uid == effective_uid())
+
+    def verified(attempt, runner):
+        if not all(private(p) for p in (home, feedback, directory)):
+            return False
+        draft, = feedback.iterdir()
+        if not re.fullmatch(r"[a-f0-9]{64}\.json", draft.name):
+            return False
+        raw = _private_bytes(draft, mode=0o600)
+        policy = _private_bytes(Path(__file__).with_name("result.json"), mode=0o400)
+        record_data = json.loads(policy)
+        if ((record_data["owner_id"], record_data["bot_id"], record_data["url"]) != binding
+                or hashlib.sha256(policy + b"\0" + raw).hexdigest() != expected
+                or json.loads(raw)["brief_sha256"] + ".json" != draft.name):
+            return False
+        ready = directory / (expected + ".ready")
+        state = runner.session_runtime_descriptor
+        instance, epoch = state["instance_id"], state["authority_epoch"]
+        if (state["state"] != "ready" or runner._draining is not False
+                or not isinstance(instance, str) or not instance or type(epoch) is not int):
+            return False
+        context = f"{attempt}:{os.getpid()}:{instance}:{epoch}".encode("ascii")
+        stamp = hashlib.sha256(context).hexdigest()
+        return (_private_bytes(ready, mode=0o400) == (stamp + "\n").encode("ascii")
+                and 0 <= time.time() - ready.lstat().st_ctime < 60)
+
+    def record(suffix):
+        parent = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            with os.fdopen(os.open(expected + suffix, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                   0o400, dir_fd=parent), "wb") as stream:
+                stream.write((expected + "\n").encode("ascii"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+
+    async def deliver(params, *, session_id=None, **kwargs):
+        refused = {"confirmed": False}
+        if (session_id is not None or kwargs or type(params) is not dict or set(params) != {"attempt"}
+                or type(params["attempt"]) is not str or not re.fullmatch("[0-9a-f]{64}", params["attempt"])):
+            return refused
+        try:
+            from gateway.config import Platform
+            from gateway.outbound.send import _dispatch_on_gateway_loop
+            from gateway.outbound.senders import _live_adapter
+            from hermes_cli.profiles import get_active_profile_name
+
+            if get_active_profile_name() != "default":
+                return refused
+            runner, adapter = _live_adapter(Platform.TELEGRAM, str(owner))
+            if (runner is None or adapter is None or getattr(adapter, "_owner_profile", None) is not None
+                    or not runner._gateway_loop.is_running()):
+                return refused
+            bot = adapter._bot
+
+            async def send():
+                if (asyncio.get_running_loop() is not runner._gateway_loop
+                        or get_active_profile_name() != "default" or adapter._bot is not bot
+                        or bot.id != bot_id or bot._LOGGER.isEnabledFor(logging.DEBUG)):
+                    return False
+                active, current = _live_adapter(Platform.TELEGRAM, str(owner))
+                if active is not runner or current is not adapter or not verified(params["attempt"], runner):
+                    return False
+                # Consume before the API call. An ambiguous response is terminal.
+                record(".spent")
+                if not verified(params["attempt"], runner):
+                    return False
+                if await _reply(bot, owner, "Private preview. " + destination) is not True:
+                    return False
+                record(".confirmed")
+                _LOG.info("Factory owner reviewed return confirmed")
+                return True
+
+            ok = await _dispatch_on_gateway_loop(runner, send, "Factory return unavailable")
+            return {"confirmed": ok is True}
+        except Exception:
+            # Never forward an exception containing API arguments to a session.
+            return refused
+
+    ctx.register_rpc("deliver_reviewed", deliver)
+
+
 def register(ctx):
-    owner, bot_id, destination = _read_result()
+    released = callable(getattr(ctx, "register_rpc", None))
+
+    def current_result():
+        return _validated_result(released=True)[:3] if released else _read_result()
+
+    owner, bot_id, destination = current_result()
     ready = datetime.now(timezone.utc)
     pending = None
     last_id = 0
@@ -242,7 +349,7 @@ def register(ctx):
                     or source.message_id != str(last_id)):
                 return
             bot = _direct_bot(source, owner, bot_id)
-            if bot is None or _read_result() != (owner, bot_id, destination):
+            if bot is None or current_result() != (owner, bot_id, destination):
                 return
             # PTB logs complete API parameters and responses at debug level.
             if bot._LOGGER.isEnabledFor(logging.DEBUG):
@@ -257,7 +364,10 @@ def register(ctx):
                     reply = ("Send /factory_preview feedback followed by one short change for this preview "
                              "(up to 240 characters). Use plain English without secrets or personal details. "
                              "Normal chat processing applies. The first request is saved for review. No build starts.")
-                elif _feedback_draft((owner, bot_id, destination), args.partition(" ")[2]):
+                elif _feedback_draft(
+                    (owner, bot_id, destination), args.partition(" ")[2],
+                    **({"released": True} if released else {}),
+                ):
                     reply = "Change request saved for review. No build started."
                 else:
                     reply = "A request already exists for this preview. Nothing was replaced."
@@ -302,3 +412,5 @@ def register(ctx):
     ) is None:
         raise RuntimeError("Factory command unavailable.")
     ctx.register_hook("pre_gateway_dispatch", observe)
+    if released and hashlib.sha256(_private_bytes(Path(__file__).with_name("result.json"), mode=0o400)).hexdigest() == "e1aa8ebd48c7d70b3493f5a892f78b847f38fc1432331d565bef8bb9cd71689f":
+        _register_return(ctx, (owner, bot_id, destination))
