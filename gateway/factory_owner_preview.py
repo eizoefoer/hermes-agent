@@ -157,6 +157,42 @@ def _lesson_binding():
         return None
 
 
+def _invocation_summary(binding):
+    """Display a sealed factory status --invocations export, never raw job text."""
+    if binding is None or binding != _lesson_binding():
+        return None
+    try:
+        raw = _private_bytes(Path(__file__).with_name("invocations.json"), mode=0o400, limit=8192)
+        record = json.loads(raw)
+        sample = binding[1]["shadow"]["comparison"]
+        if (record["scope"] != "original_generation" or record["state"] != "review_required"
+                or record["live_dispatch_authorized"] is not False
+                or any(record[k] != sample[k] for k in ("receipt_sha256", "plan_sha256", "brief_sha256"))
+                or set(record["jobs"]) != {"left", "right"}):
+            return None
+        durations = []
+        for slot in ("left", "right"):
+            job = record["jobs"][slot]
+            seconds = job["seconds"]
+            if (job["provider"] != "local" or job["route"] != "offline_container"
+                    or job["runtime"] != "/opt/llama-b12552/llama-completion"
+                    or job["model"] is not None or job["cost"] is not None
+                    or type(seconds) not in (int, float) or not 0 <= seconds <= 86400
+                    or not all(re.fullmatch("[0-9a-f]{64}", job[k]) for k in (
+                        "job_sha256", "attempt_sha256", "terminal_sha256", "output_sha256", "joined_source_sha256"))):
+                return None
+            durations.append(f"{seconds:.1f}s")
+        if any(record["jobs"]["left"][k] == record["jobs"]["right"][k]
+               for k in ("job_sha256", "attempt_sha256")):
+            return None
+        return hashlib.sha256(raw).digest(), (
+            f"Original build: two local CPU workers. Left {durations[0]}, right {durations[1]}. "
+            "Both outputs traced to the joined files. Model version and cost unknown."
+        )
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        return None
+
+
 def _lesson_reply(binding, args):
     """Read or change one pinned private preference under the canonical profile lock."""
     import fcntl
@@ -484,6 +520,7 @@ def register(ctx):
     rpc = callable(getattr(ctx, "register_rpc", None))
     # The fork can verify the sealed follow-up without a delivery RPC.
     lesson = _lesson_binding()
+    invocations = _invocation_summary(lesson)
     released = rpc or lesson is not None
 
     def current_result():
@@ -605,6 +642,8 @@ def register(ctx):
                          "/factory_preview feedback — suggest a change for review")
                 if review is not None and _owner_review() == review:
                     reply += "\n\n" + review[1]
+                if invocations is not None and _invocation_summary(lesson) == invocations:
+                    reply += "\n\n" + invocations[1]
                 if lesson is not None:
                     reply += "\n\n/factory_preview lesson — review checks and current priority"
                 await _reply(bot, owner, reply)

@@ -1047,3 +1047,37 @@ def test_lesson_rejects_drift_scope_and_unapproved_transitions():
         step("apply", shadow, _lesson_sample("e"), None)
     with pytest.raises(ValueError):
         step("rollback", active, _lesson_sample("e"), approval)
+
+
+@pytest.mark.parametrize("command", ["continuity"], indirect=True)
+def test_invocations_trace_the_original_reservation_without_changing_it(command, correction_claim_case):
+    first, _, claim, alternate, _ = correction_claim_case
+    root = claim["build_claim"].parent
+    command.run = command.run.rename(root / "generated")
+    command.state_dir = command.state_dir.rename(root / "review")
+    opts = dict(_generated_options(command), **claim, invocations=True,
+                local_image_sha256=_IMAGE.removeprefix("sha256:"), expect_sha256=first["receipt_sha256"])
+
+    def snapshot():
+        return {p: (p.stat().st_ino, p.stat().st_mtime_ns, _digest(p.read_bytes()))
+                for p in root.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    report = _run(command, "status", **opts)
+    assert report == _run(command, "status", **opts)
+    assert report["receipt_sha256"] == first["receipt_sha256"]
+    assert report["claim_sha256"] == claim["build_claim_sha256"]
+    assert report["live_dispatch_authorized"] is False
+    assert report["candidate_executed"] is report["tests_executed"] is False
+    assert len({v["attempt_sha256"] for v in report["jobs"].values()}) == 2
+    for slot, job in report["jobs"].items():
+        assert job["model"] is job["cost"] is None
+        assert job["route"] == "offline_container"
+        assert job["output_sha256"] == _digest((command.run / "generation" / slot / "generation.stdout").read_bytes())
+        assert job["joined_source_sha256"] == first["outcome"]["workers"][slot]["content_sha256"]
+    for change in (alternate, {"local_image_sha256": _digest(b"different image")}, {"expect_sha256": "b" * 64}):
+        with pytest.raises(ValueError):
+            _run(command, "status", **(opts | change))
+    with pytest.raises(ValueError):
+        _run(command, "review", **opts)
+    assert snapshot() == before
