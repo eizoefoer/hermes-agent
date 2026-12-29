@@ -27,7 +27,9 @@ from .factory_pilot import (
     PREVIEW_READ_REQUESTS,
     direct_owner_message,
     is_preview_feedback,
+    is_review_preference,
     matches_private_result,
+    review_order_transition,
 )
 from .factory_result_bot import _RESERVED, _admits_message, _reply, _reserve_build, fresh_direct_message
 
@@ -47,17 +49,17 @@ _UNCERTAIN = (
 )
 
 
-def _private_bytes(path, *, mode=None):
+def _private_bytes(path, *, mode=None, limit=1024):
     effective_uid = getattr(os, "geteuid", None)
     if effective_uid is None or not hasattr(os, "O_NOFOLLOW"):
         raise RuntimeError("Private result delivery requires local file ownership checks.")
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1024
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit
                 or info.st_uid != effective_uid() or info.st_mode & 0o077
                 or (mode is not None and stat.S_IMODE(info.st_mode) != mode)):
             raise ValueError("Expected a private operator receipt.")
-        return stream.read(1025)
+        return stream.read(limit + 1)
 
 
 # Exact release receipts, never destinations or paths from a caller.
@@ -128,6 +130,116 @@ def _owner_review():
         "Lesson for review: use only permitted inputs and operators, without function calls. "
         "The hint was withdrawn. A future comparison requires separate approval."
     )
+
+
+def _lesson_binding():
+    """Use only installer-owned input, pinned again at plugin registration."""
+    try:
+        raw = _private_bytes(Path(__file__).with_name("lesson.json"), mode=0o400, limit=4096)
+        binding = json.loads(raw)
+        shadow = binding["shadow"]
+        if (binding["result_sha256"] != _FOLLOW_UP_RESULT
+                or hashlib.sha256(_private_bytes(Path(__file__).with_name("result.json"),
+                                                 mode=0o400)).hexdigest() != binding["result_sha256"]
+                or shadow["comparison"]["brief_sha256"] != _validated_result(released=True)[3]
+                or shadow["comparison"]["scope_sha256"] != shadow["origin"]["scope_sha256"]
+                or shadow["eligible"] is not True
+                or shadow["comparison"]["findings"] != {"left": {}, "right": {}}
+                or set(shadow["origin"]["findings"]) != {"left", "right"}
+                or not all(isinstance(row, dict) and row
+                           and all(type(n) is int and 1 <= n <= 2048 for n in row.values())
+                           for row in shadow["origin"]["findings"].values())
+                or {key for row in shadow["origin"]["findings"].values() for key in row}
+                != {"function_call", "unsupported_literal"}):
+            return None
+        return hashlib.sha256(raw).digest(), binding
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        return None
+
+
+def _lesson_reply(binding, args):
+    """Read or change one pinned private preference under the canonical profile lock."""
+    import fcntl
+
+    if binding is None or binding != _lesson_binding():
+        raise ValueError("Lesson binding changed")
+    policy_pin, policy = binding
+    shadow = policy["shadow"]
+    scope = shadow["origin"]["scope_sha256"]
+    if not re.fullmatch("[0-9a-f]{64}", scope):
+        raise ValueError("Unexpected review scope")
+    name = scope + ".json"
+    directory = Path(policy["directory"])
+    if directory.name != "factory-review-lessons" or directory.resolve(strict=True) != directory:
+        raise ValueError("Invalid operator directory")
+    with ExitStack() as stack:
+        fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        uid = getattr(os, "geteuid")()
+        if ((info.st_dev, info.st_ino) != (policy["device"], policy["inode"])
+                or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700):
+            raise ValueError("Operator profile changed")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def read():
+            with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as f:
+                node = os.fstat(f.fileno())
+                if (not stat.S_ISREG(node.st_mode) or node.st_uid != uid or node.st_nlink != 1
+                        or stat.S_IMODE(node.st_mode) != 0o600 or not 0 < node.st_size <= 8192):
+                    raise ValueError("Invalid private receipt")
+                return f.read(8193)
+
+        def encode(row):
+            return (json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+
+        raw = read()
+        current = json.loads(raw)
+        if encode(current) != raw:
+            raise ValueError("Review receipt changed")
+        review_order_transition(shadow, current, "status")
+        if args != "lesson":
+            action, _, code = args.partition(" ")
+            expected = hashlib.sha256(policy_pin + action.encode() + raw).hexdigest()[:32]
+            if code != expected or action not in ("prioritize", "rollback"):
+                return "Review decision is stale. Use /factory_preview lesson for the current status."
+            promote = action == "prioritize"
+            current = review_order_transition(shadow, current, "promote" if promote else "rollback",
+                                              hashlib.sha256(raw).hexdigest() if promote else None)
+            data = encode(current)
+            temp = ".review-" + secrets.token_hex(16)
+            handle = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+            try:
+                with os.fdopen(handle, "wb") as out:
+                    os.fchmod(out.fileno(), 0o600)
+                    out.write(data)
+                    out.flush()
+                    os.fsync(out.fileno())
+                if (binding != _lesson_binding() or not os.path.samestat(info, directory.lstat())
+                        or read() != raw):
+                    raise ValueError("Review changed before selection")
+                os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
+                os.fsync(fd)
+            finally:
+                try:
+                    os.unlink(temp, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+            raw = read()
+            if raw != data:
+                raise ValueError("Review write unconfirmed")
+        phase = current["phase"]
+        if phase == "rolled_back":
+            return "Review priority withdrawn. Default order restored. Worker instructions are unchanged."
+        active = phase == "active"
+        command = "rollback" if active else "prioritize"
+        code = hashlib.sha256(policy_pin + command.encode() + raw).hexdigest()[:32]
+        title = "Review priority active." if active else "Pending your review. No priority applied."
+        return (title + "\nCheck function calls and unsupported literals first on matching arithmetic reviews. "
+                "Both earlier files flagged. Neither follow-up file flagged. "
+                "Worker instructions stay unchanged. No build starts.\n\n"
+                + ("Restore default order" if active else "Prioritize these checks")
+                + f" by sending this exact command:\n/factory_preview {command} {code}")
 
 
 def _feedback_draft(binding, request, *, released=False):
@@ -369,7 +481,10 @@ def _register_return(ctx, binding, policy_pin):
 
 
 def register(ctx):
-    released = callable(getattr(ctx, "register_rpc", None))
+    rpc = callable(getattr(ctx, "register_rpc", None))
+    # The fork can verify the sealed follow-up without a delivery RPC.
+    lesson = _lesson_binding()
+    released = rpc or lesson is not None
 
     def current_result():
         return _validated_result(released=True)[:3] if released else _read_result()
@@ -386,7 +501,8 @@ def register(ctx):
         nonlocal pending, last_id
         text = getattr(event, "text", None)
         feedback = is_preview_feedback(text)
-        if not feedback and text not in PREVIEW_READ_REQUESTS and text != "/factory_preview build":
+        decision = lesson is not None and is_review_preference(text)
+        if not decision and not feedback and text not in PREVIEW_READ_REQUESTS and text != "/factory_preview build":
             return
         try:
             args = text.partition(" ")[2]
@@ -399,7 +515,14 @@ def register(ctx):
                     or type(raw.message_id) is not int or raw.message_id <= last_id
                     or str(raw.message_id) != source.message_id or event.message_id != source.message_id):
                 return
-            if text in PREVIEW_READ_REQUESTS and (event.message_type.value == "text" or action == "result."):
+            if decision:
+                if (event.message_type.value != "command" or not fresh_direct_message(raw, ready)
+                        or not direct_owner_message(raw, owner)
+                        or not any(e.type == "bot_command" and e.offset == 0 and e.length == len("/factory_preview")
+                                   for e in raw.entities)):
+                    return
+                action = "lesson"
+            elif text in PREVIEW_READ_REQUESTS and (event.message_type.value == "text" or action == "result."):
                 # Telegram can deliver pasted slash text without a command entity.
                 # After normal authorized dispatch this may only show static help.
                 if (event.message_type.value not in ("command", "text")
@@ -434,6 +557,13 @@ def register(ctx):
             # PTB logs complete API parameters and responses at debug level.
             if bot._LOGGER.isEnabledFor(logging.DEBUG):
                 _LOG.warning("Factory owner delivery disabled during transport debug logging")
+                return
+            if action == "lesson":
+                try:
+                    reply = _lesson_reply(lesson, args)
+                except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                    reply = "Review status unconfirmed. Check /factory_preview lesson before taking any action."
+                await _reply(bot, owner, reply)
                 return
             if action == "usage":
                 await _reply(bot, owner, _USAGE)
@@ -475,6 +605,8 @@ def register(ctx):
                          "/factory_preview feedback — suggest a change for review")
                 if review is not None and _owner_review() == review:
                     reply += "\n\n" + review[1]
+                if lesson is not None:
+                    reply += "\n\n/factory_preview lesson — review checks and current priority"
                 await _reply(bot, owner, reply)
             elif action == "result":
                 await _reply(bot, owner, "Private preview. " + destination)
@@ -495,7 +627,7 @@ def register(ctx):
     ) is None:
         raise RuntimeError("Factory command unavailable.")
     ctx.register_hook("pre_gateway_dispatch", observe)
-    if released:
+    if rpc:
         policy_pin = hashlib.sha256(_private_bytes(Path(__file__).with_name("result.json"), mode=0o400)).hexdigest()
         if policy_pin in (_FIRST_RESULT, _FOLLOW_UP_RESULT):
             _register_return(ctx, (owner, bot_id, destination), policy_pin)

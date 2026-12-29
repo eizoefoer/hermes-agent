@@ -5168,11 +5168,12 @@ class TelegramAdapter(BasePlatformAdapter):
     def _bind_factory_transport(self, event, update, context, msg):
         # Plain pasted read requests may receive static usage only. Preserve
         # the original event type and raw Telegram command evidence.
-        from gateway.factory_pilot import PREVIEW_READ_REQUESTS, is_preview_feedback
+        from gateway.factory_pilot import PREVIEW_READ_REQUESTS, is_preview_feedback, is_review_preference
 
         if event.text in PREVIEW_READ_REQUESTS or (
             event.message_type == MessageType.COMMAND
-            and (event.text == "/factory_preview build" or is_preview_feedback(event.text))
+            and (event.text == "/factory_preview build" or is_preview_feedback(event.text)
+                 or is_review_preference(event.text))
         ):
             from hermes_cli.plugins import get_factory_owner_handler
 

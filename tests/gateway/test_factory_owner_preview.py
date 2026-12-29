@@ -56,6 +56,10 @@ async def test_operator_plugin_dispatches_native_owner_commands(monkeypatch, tmp
     monkeypatch.setattr(plugin, "_read_result", lambda: (42, 56, url))
     monkeypatch.setattr(plugin, "_request_build", reserve)
     monkeypatch.setattr(telegram, "LinkPreviewOptions", NS)
+    review = Mock(return_value="Review status")
+    monkeypatch.setattr(plugin, "_lesson_binding", lambda: ("sealed", {}))
+    monkeypatch.setattr(plugin, "_validated_result", lambda *, released: (42, 56, url, "a" * 64))
+    monkeypatch.setattr(plugin, "_lesson_reply", review)
     manager = plugins.PluginManager()
     monkeypatch.setattr(plugins, "_plugin_manager", manager)
     monkeypatch.setattr(plugins, "get_bundled_plugins_dir", lambda: tmp_path / "no-bundled-plugins")
@@ -117,6 +121,15 @@ async def test_operator_plugin_dispatches_native_owner_commands(monkeypatch, tmp
             await adapter._handle_command(update("result", 6), context)
             pilot.submit_approved_brief.assert_awaited_once_with(b"fixed")
             bot.send_message.assert_not_awaited()
+        await adapter._handle_command(update("lesson", 1, sender=43), context)
+        await adapter._handle_command(update("prioritize invalid", 2), context)
+        review.assert_not_called()
+        for mid, action in enumerate(("lesson", "prioritize " + "a" * 32, "rollback " + "b" * 32), 3):
+            await adapter._handle_command(update(action, mid), context)
+            review.assert_called_once_with(("sealed", {}), action)
+            assert _protected_reply(bot.send_message) == "Review status"
+            review.reset_mock()
+            bot.send_message.reset_mock()
         command_hook.reset_mock()
         result = update("result", 7)
         await adapter._handle_command(result, context)
@@ -958,3 +971,50 @@ def test_dedicated_build_session_does_not_acknowledge_hold(monkeypatch):
         reply.assert_not_awaited()
 
     asyncio.run(run())
+
+
+def test_review_order_transition_requires_pin_and_preserves_terminal_rollback():
+    from gateway.factory_pilot import review_order_transition
+
+    def digest(value):
+        raw = (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode('utf-8')
+        return hashlib.sha256(raw).hexdigest()
+
+    origin = dict(scope_sha256='a' * 64, receipt_sha256='b' * 64,
+                  plan_sha256='c' * 64, brief_sha256='d' * 64,
+                  findings={'left': {'function_call': 1}, 'right': {}},
+                  source_sha256='e' * 64)
+    comparison = dict(scope_sha256='a' * 64, receipt_sha256='1' * 64,
+                      plan_sha256='2' * 64, brief_sha256='3' * 64,
+                      findings={'left': {}, 'right': {}}, source_sha256=None)
+    proposed = dict(phase='proposed', origin=origin, scope='static_review_order',
+                    worker_guidance=False, live_dispatch_authorized=False, state='review_required')
+    shadow = dict(proposed, phase='shadow', comparison=comparison,
+                  proposed_from=digest(proposed), eligible=True)
+    pin = digest(shadow)
+    active = dict(shadow, phase='active', approved_review_order_sha256=pin)
+    rolled_back = dict(active, phase='rolled_back', restored_from=digest(active))
+
+    assert review_order_transition(shadow, shadow, 'status') == shadow
+    for bad_pin in (None, pin[:-1], '0' * 64):
+        with pytest.raises(ValueError):
+            review_order_transition(shadow, shadow, 'promote', bad_pin)
+    assert review_order_transition(shadow, shadow, 'promote', pin) == active
+    with pytest.raises(ValueError):
+        review_order_transition(shadow, active, 'promote', pin)
+    assert review_order_transition(shadow, active, 'rollback') == rolled_back
+    assert review_order_transition(shadow, rolled_back, 'status') == rolled_back
+    with pytest.raises(ValueError):
+        review_order_transition(shadow, rolled_back, 'promote', pin)
+    with pytest.raises(ValueError):
+        review_order_transition(shadow, rolled_back, 'rollback')
+
+    for changes in ({'eligible': False}, {'eligible': 1}, {'eligible': None},
+                    {'worker_guidance': True}, {'live_dispatch_authorized': True},
+                    {'scope': 'other'}, {'state': 'active'}):
+        altered = dict(shadow, **changes)
+        with pytest.raises(ValueError):
+            review_order_transition(altered, altered, 'promote', digest(altered))
+    tampered = dict(active, approved_review_order_sha256='0' * 64)
+    with pytest.raises(ValueError):
+        review_order_transition(shadow, tampered, 'rollback')
