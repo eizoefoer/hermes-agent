@@ -6,9 +6,11 @@ import logging
 import os
 import socket
 import stat
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from types import ModuleType
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
@@ -311,6 +313,182 @@ def _protected_reply(send):
     assert message["protect_content"] is True
     assert message["link_preview_options"].is_disabled is True
     return message["text"]
+
+
+@pytest.fixture
+def reviewed_return_fixture(monkeypatch, tmp_path, request):
+    if not hasattr(os, "geteuid") or not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("requires POSIX file ownership checks")
+    import telegram
+    import telegram.error
+
+    from gateway.config import Platform
+    from hermes_cli import profiles
+
+    follow_up = getattr(request, "param", True)
+    home = tmp_path.resolve()
+    home.chmod(0o700)
+    entry = home / "plugins" / "factory-owner-preview" / "__init__.py"
+    entry.parent.mkdir(parents=True, mode=0o700)
+    entry.touch()
+    monkeypatch.setattr(plugin, "__file__", str(entry))
+    monkeypatch.setattr(plugin, "matches_private_result", Mock(return_value=False))
+    monkeypatch.setattr(profiles, "get_active_profile_name", lambda: "default")
+    monkeypatch.setattr(telegram, "LinkPreviewOptions", NS)
+    monkeypatch.setattr(telegram.error, "TelegramError", RuntimeError)
+
+    def write_private(path, raw, mode=0o400):
+        path.unlink(missing_ok=True)
+        path.write_bytes(raw)
+        path.chmod(mode)
+
+    def document(**values):
+        return (json.dumps(values, sort_keys=True) + "\n").encode("ascii")
+
+    prior_brief = "a" * 64
+    current_brief = "b" * 64
+    first_url = "https://fixture.invalid/original-preview"
+    follow_up_url = "https://fixture.invalid/follow-up-preview"
+    first_policy = document(owner_id=42, bot_id=56, url=first_url, brief_sha256=prior_brief)
+    follow_up_policy = document(owner_id=42, bot_id=56, url=follow_up_url, brief_sha256=current_brief)
+    prior_draft = document(brief_sha256=prior_brief, request="Increase label size.",
+                           state="review_required", live_dispatch_authorized=False)
+    current_draft = document(brief_sha256=current_brief, request="Show the selected interval.",
+                             state="review_required", live_dispatch_authorized=False)
+    first_return = hashlib.sha256(first_policy + b"\0" + prior_draft).hexdigest()
+    follow_up_return = hashlib.sha256(follow_up_policy + b"\0" + current_draft).hexdigest()
+    history_pin = hashlib.sha256(follow_up_policy + b"\0" + prior_draft).hexdigest()
+    prior_ready = hashlib.sha256(b"synthetic first attempt").hexdigest().encode("ascii") + b"\n"
+    monkeypatch.setattr(plugin, "_FIRST_RESULT", hashlib.sha256(first_policy).hexdigest())
+    monkeypatch.setattr(plugin, "_FOLLOW_UP_RESULT", hashlib.sha256(follow_up_policy).hexdigest())
+    monkeypatch.setattr(plugin, "_FIRST_READY", hashlib.sha256(follow_up_policy + b"\0" + prior_ready).hexdigest())
+    monkeypatch.setattr(plugin, "_FIRST_RETURN", first_return)
+    monkeypatch.setattr(plugin, "_FOLLOW_UP_RETURN", follow_up_return)
+    monkeypatch.setattr(plugin, "_FOLLOW_UP_HISTORY", history_pin)
+
+    policy = entry.with_name("result.json")
+    feedback = home / "factory-feedback"
+    returns = home / "factory-return"
+    feedback.mkdir(mode=0o700)
+    returns.mkdir(mode=0o700)
+    prior = feedback / (prior_brief + ".json")
+    current = feedback / (current_brief + ".json")
+    write_private(prior, prior_draft, 0o600)
+    write_private(policy, follow_up_policy if follow_up else first_policy)
+    expected = follow_up_return if follow_up else first_return
+    historical = {}
+    if follow_up:
+        write_private(current, current_draft, 0o600)
+        historical = {
+            returns / (first_return + ".ready"): prior_ready,
+            returns / (first_return + ".spent"): (first_return + "\n").encode("ascii"),
+            returns / (first_return + ".confirmed"): (first_return + "\n").encode("ascii"),
+        }
+        for path, raw in historical.items():
+            write_private(path, raw)
+
+    attempt = "c" * 64
+    runtime = {"state": "ready", "instance_id": "fixture-runtime", "authority_epoch": 7}
+    stamp = hashlib.sha256(f"{attempt}:{os.getpid()}:fixture-runtime:7".encode("ascii")).hexdigest()
+    write_private(returns / (expected + ".ready"), (stamp + "\n").encode("ascii"))
+    spent = returns / (expected + ".spent")
+    confirmed = returns / (expected + ".confirmed")
+    marker = (expected + "\n").encode("ascii")
+
+    async def send_message(**kwargs):
+        assert spent.read_bytes() == marker
+        assert not confirmed.exists()
+        return NS(chat=NS(type="private", id=42), text=kwargs["text"], message_id=9,
+                  has_protected_content=kwargs["protect_content"])
+
+    bot = NS(id=56, _LOGGER=NS(isEnabledFor=lambda level: False),
+             send_message=AsyncMock(side_effect=send_message))
+    adapter = NS(_bot=bot)
+    runner = NS(_draining=False, session_runtime_descriptor=runtime)
+
+    async def dispatch(active, send, unavailable):
+        assert active is runner
+        return await send()
+
+    def live_adapter(platform, recipient):
+        assert (platform, recipient) == (Platform.TELEGRAM, "42")
+        return runner, adapter
+
+    # Only the native gateway supplies these RPC transport modules. Stub that
+    # boundary while using the real plugin registration and reply validation.
+    outbound = ModuleType("gateway.outbound")
+    outbound.__path__ = []
+    send_module = ModuleType("gateway.outbound.send")
+    send_module._dispatch_on_gateway_loop = dispatch
+    senders_module = ModuleType("gateway.outbound.senders")
+    senders_module._live_adapter = live_adapter
+    for module in (outbound, send_module, senders_module):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    ctx = NS(register_command=Mock(return_value=True), register_hook=Mock(), register_rpc=Mock())
+    plugin.register(ctx)
+    ctx.register_rpc.assert_called_once()
+    name, deliver = ctx.register_rpc.call_args.args
+    assert name == "deliver_reviewed"
+    bot.send_message.assert_not_awaited()
+
+    async def deliver_once():
+        runner._gateway_loop = asyncio.get_running_loop()
+        return await deliver({"attempt": attempt})
+
+    return NS(deliver=deliver_once, send=bot.send_message, spent=spent, confirmed=confirmed,
+              marker=marker, historical=historical, prior=prior, current=current, policy=policy,
+              prior_ready=returns / (first_return + ".ready"),
+              prior_confirmed=returns / (first_return + ".confirmed"),
+              destination=follow_up_url if follow_up else first_url, write_private=write_private)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reviewed_return_fixture", [True, False], indirect=True,
+                         ids=["two-draft-follow-up", "original-one-draft"])
+async def test_reviewed_return_delivers_once(reviewed_return_fixture):
+    preview = reviewed_return_fixture
+    assert await preview.deliver() == {"confirmed": True}
+    assert await preview.deliver() == {"confirmed": False}
+    assert _protected_reply(preview.send) == f"Private preview. {preview.destination}"
+    assert preview.spent.read_bytes() == preview.confirmed.read_bytes() == preview.marker
+    assert {path: path.read_bytes() for path in preview.historical} == preview.historical
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path,replacement", [
+    pytest.param("prior", None, id="missing-prior-draft"),
+    pytest.param("current", None, id="missing-current-draft"),
+    pytest.param("prior", b"{}\n", id="changed-prior-draft"),
+    pytest.param("current", b"{}\n", id="changed-current-draft"),
+    pytest.param("prior_ready", b"0" * 64 + b"\n", id="changed-prior-readiness"),
+    pytest.param("prior_confirmed", None, id="missing-prior-confirmation"),
+    pytest.param("prior_confirmed", b"0" * 64 + b"\n", id="changed-prior-confirmation"),
+    pytest.param("policy", b"{}\n", id="changed-policy"),
+])
+async def test_follow_up_return_refuses_changed_evidence(reviewed_return_fixture, path, replacement):
+    preview = reviewed_return_fixture
+    target = getattr(preview, path)
+    if replacement is None:
+        target.unlink()
+    else:
+        preview.write_private(target, replacement, stat.S_IMODE(target.stat().st_mode))
+
+    assert await preview.deliver() == {"confirmed": False}
+    preview.send.assert_not_awaited()
+    assert not preview.spent.exists() and not preview.confirmed.exists()
+
+
+@pytest.mark.asyncio
+async def test_follow_up_return_keeps_unconfirmed_attempt_spent(reviewed_return_fixture):
+    preview = reviewed_return_fixture
+    preview.send.side_effect = OSError("fixture transport did not acknowledge the request")
+    assert await preview.deliver() == {"confirmed": False}
+    assert await preview.deliver() == {"confirmed": False}
+    preview.send.assert_awaited_once()
+    assert preview.spent.read_bytes() == preview.marker
+    assert not preview.confirmed.exists()
+    assert {path: path.read_bytes() for path in preview.historical} == preview.historical
 
 
 @pytest.mark.asyncio
