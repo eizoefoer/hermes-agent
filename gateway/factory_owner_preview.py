@@ -200,9 +200,12 @@ def _register_return(ctx, binding):
     directory = home / "factory-return"
 
     def private(path):
+        effective_uid = getattr(os, "geteuid", None)
+        if effective_uid is None:
+            return False
         info = path.lstat()
         return (path.resolve(strict=True) == path and stat.S_ISDIR(info.st_mode)
-                and stat.S_IMODE(info.st_mode) == 0o700 and info.st_uid == os.geteuid())
+                and stat.S_IMODE(info.st_mode) == 0o700 and info.st_uid == effective_uid())
 
     def verified(attempt, runner):
         if not all(private(p) for p in (home, feedback, directory)):
