@@ -60,6 +60,15 @@ def _private_bytes(path, *, mode=None):
         return stream.read(1025)
 
 
+# Exact release receipts, never destinations or paths from a caller.
+_FIRST_RESULT = "e1aa8ebd48c7d70b3493f5a892f78b847f38fc1432331d565bef8bb9cd71689f"
+_FOLLOW_UP_RESULT = "c73147a4f9fa809a61af67edc0475bec23554b154df596f7f8536c7a3f3e639e"
+_FIRST_READY = "c75b9421e5da506624d320398c5a505bc1c456b7dbb30bc6a155ea7754794cbf"
+_FIRST_RETURN = "16a99f66bab8e891b740c0886e9e4e1c8a55886bb1d099994688ff87fb4a3163"
+_FOLLOW_UP_RETURN = "c8956c0e764d11fba86af22d1a07f036af7ea54b3e09a2adca3b8f1e08aec15d"
+_FOLLOW_UP_HISTORY = "7e1d70dfab1de89e632981cbf5b3aef94087c1ee01bbbab5df3511462ad31ba0"
+
+
 def _validated_result(*, released=False):
     raw = _private_bytes(Path(__file__).with_name("result.json"), mode=0o400 if released else None)
     record = json.loads(raw)
@@ -69,7 +78,7 @@ def _validated_result(*, released=False):
     if (type(owner) is not int or type(bot) is not int or min(owner, bot) <= 0 or bot == owner
             or not (((not released or hashlib.sha256(raw).hexdigest() == "da91385bed92be1a59e5a004acff27f7b8edfa621ce54911c2aa88ac59b92e04")
                      and matches_private_result(bytes.fromhex(record["brief_sha256"]), record["url"]))
-                    or (released and hashlib.sha256(raw).hexdigest() == "e1aa8ebd48c7d70b3493f5a892f78b847f38fc1432331d565bef8bb9cd71689f"))):
+                    or (released and hashlib.sha256(raw).hexdigest() in (_FIRST_RESULT, _FOLLOW_UP_RESULT)))):
         raise ValueError("Unverified Factory destination.")
     return owner, bot, record["url"], bytes.fromhex(record["brief_sha256"]).hex()
 
@@ -221,9 +230,12 @@ def _direct_bot(source, owner, expected_bot):
 
 
 # Release template. Inserted into the owner plugin only for a reviewed revision.
-def _register_return(ctx, binding):
+def _register_return(ctx, binding, policy_pin):
     """One foreground operator handoff. Loading the plugin never sends anything."""
-    expected = "16a99f66bab8e891b740c0886e9e4e1c8a55886bb1d099994688ff87fb4a3163"
+    if policy_pin not in (_FIRST_RESULT, _FOLLOW_UP_RESULT):
+        raise ValueError("Unverified return policy.")
+    follow_up = policy_pin == _FOLLOW_UP_RESULT
+    expected = _FOLLOW_UP_RETURN if follow_up else _FIRST_RETURN
     owner, bot_id, destination = binding
     home = Path(__file__).resolve(strict=True).parents[2]
     feedback = home / "factory-feedback"
@@ -237,18 +249,42 @@ def _register_return(ctx, binding):
         return (path.resolve(strict=True) == path and stat.S_ISDIR(info.st_mode)
                 and stat.S_IMODE(info.st_mode) == 0o700 and info.st_uid == effective_uid())
 
-    def verified(attempt, runner):
+    def verified(attempt, runner, *, consumed=False):
         if not all(private(p) for p in (home, feedback, directory)):
             return False
-        draft, = feedback.iterdir()
-        if not re.fullmatch(r"[a-f0-9]{64}\.json", draft.name):
-            return False
-        raw = _private_bytes(draft, mode=0o600)
         policy = _private_bytes(Path(__file__).with_name("result.json"), mode=0o400)
+        if hashlib.sha256(policy).hexdigest() != policy_pin:
+            return False
         record_data = json.loads(policy)
-        if ((record_data["owner_id"], record_data["bot_id"], record_data["url"]) != binding
-                or hashlib.sha256(policy + b"\0" + raw).hexdigest() != expected
-                or json.loads(raw)["brief_sha256"] + ".json" != draft.name):
+        if (record_data["owner_id"], record_data["bot_id"], record_data["url"]) != binding:
+            return False
+        required = {expected}
+        if follow_up:
+            # The original delivery must be complete. Never consume or reset its markers.
+            entries = {_FIRST_RETURN + suffix for suffix in (".ready", ".spent", ".confirmed")}
+            entries.add(expected + ".ready")
+            if consumed:
+                entries.add(expected + ".spent")
+                if _private_bytes(directory / (expected + ".spent"), mode=0o400) != (expected + "\n").encode():
+                    return False
+            if {entry.name for entry in directory.iterdir()} != entries:
+                return False
+            prior_ready = _private_bytes(directory / (_FIRST_RETURN + ".ready"), mode=0o400)
+            if hashlib.sha256(policy + b"\0" + prior_ready).hexdigest() != _FIRST_READY:
+                return False
+            for suffix in (".spent", ".confirmed"):
+                if _private_bytes(directory / (_FIRST_RETURN + suffix), mode=0o400) != (_FIRST_RETURN + "\n").encode():
+                    return False
+            required.add(_FOLLOW_UP_HISTORY)
+        for draft in feedback.iterdir():
+            if not required or not re.fullmatch(r"[a-f0-9]{64}\.json", draft.name):
+                return False
+            raw = _private_bytes(draft, mode=0o600)
+            pin = hashlib.sha256(policy + b"\0" + raw).hexdigest()
+            if pin not in required or json.loads(raw)["brief_sha256"] + ".json" != draft.name:
+                return False
+            required.remove(pin)
+        if required:
             return False
         ready = directory / (expected + ".ready")
         state = runner.session_runtime_descriptor
@@ -302,7 +338,7 @@ def _register_return(ctx, binding):
                     return False
                 # Consume before the API call. An ambiguous response is terminal.
                 record(".spent")
-                if not verified(params["attempt"], runner):
+                if not verified(params["attempt"], runner, consumed=True):
                     return False
                 if await _reply(bot, owner, "Private preview. " + destination) is not True:
                     return False
@@ -446,5 +482,7 @@ def register(ctx):
     ) is None:
         raise RuntimeError("Factory command unavailable.")
     ctx.register_hook("pre_gateway_dispatch", observe)
-    if released and hashlib.sha256(_private_bytes(Path(__file__).with_name("result.json"), mode=0o400)).hexdigest() == "e1aa8ebd48c7d70b3493f5a892f78b847f38fc1432331d565bef8bb9cd71689f":
-        _register_return(ctx, (owner, bot_id, destination))
+    if released:
+        policy_pin = hashlib.sha256(_private_bytes(Path(__file__).with_name("result.json"), mode=0o400)).hexdigest()
+        if policy_pin in (_FIRST_RESULT, _FOLLOW_UP_RESULT):
+            _register_return(ctx, (owner, bot_id, destination), policy_pin)
