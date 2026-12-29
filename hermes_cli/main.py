@@ -11462,6 +11462,16 @@ def _add_factory_arguments(factory_parser):
              "draft (author, task_id, lesson_id, focus_tags, text). Requires both review pins and local image.",
     )
     factory_parser.add_argument(
+        "--review-lesson", choices=("propose", "shadow", "promote", "status", "apply", "rollback"),
+        help="Track private checks with status. Apply on compatible status or first-pass follow-up. "
+             "Use a private 0700 factory-review-lessons directory in the operator profile. Never guides workers.",
+    )
+    factory_parser.add_argument("--lesson-state-sha256", help="Expected review lesson state for this transition or use")
+    factory_parser.add_argument(
+        "--approve-review-order", metavar="SHADOW_SHA256",
+        help="Explicit operator approval of exactly the reviewed shadow for private reviewer ordering only",
+    )
+    factory_parser.add_argument(
         "--source-advice", nargs=4, metavar=("CHECK", "CHECK_SHA256", "PROPOSAL", "PROPOSAL_SHA256"),
         help="Review a pinned static source rejection on a private copy of a generated join receipt. "
              "Supply the original claim, worker plan, image and current receipt pins. No code runs.",
