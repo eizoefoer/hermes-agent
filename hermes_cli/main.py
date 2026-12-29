@@ -11447,6 +11447,11 @@ def _add_factory_arguments(factory_parser):
     factory_parser.add_argument("--worker-plan", type=Path, help="Original admitted worker plan for join status or a linked correction")
     factory_parser.add_argument("--build-claim", type=Path, help="Claimed capacity.json or resume.json beside its hold. For a budgeted join, include this file, "
                                "its pin and --worker-plan on status and when linking the original review to a correction")
+    factory_parser.add_argument(
+        "--invocations", action="store_true",
+        help="Status only. Show original local jobs and attempts from a pinned managed join. Requires "
+             "the original reservation, review, worker plan, claim, join, generation plan and image pins.",
+    )
     factory_parser.add_argument("--build-claim-sha256", help="Independent pin for the original build claim")
     factory_parser.add_argument(
         "--require-worker-files", action="store_true",

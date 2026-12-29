@@ -1044,7 +1044,63 @@ def _review_lesson(args, result, lineage, read, uid):
         return policy
 
 
+def _invocation_status(args, status, read, inputs, review):
+    """Reconstruct the original pair from the pinned review, never a later correction.
+
+    A container identifies a local attempt. Model version, price and any
+    unobserved attempts cannot be recovered from filenames or quota samples.
+    """
+    outcome = status["outcome"]
+    require(outcome["kind"] == "generated_join" and status["phase"] == "review_required")
+    lineage = status["build_lineage"]
+    with _directory(args.build_claim.parent) as root:
+        info = os.fstat(root)
+        reservation = [info.st_dev, info.st_ino]
+        for name, handle in (("generated", inputs), ("review", review)):
+            require(os.path.samestat(os.stat(name, dir_fd=root, follow_symlinks=False), os.fstat(handle)))
+        claim = _read(Path(args.build_claim.name), 65536, parent=root, private=True)
+        require(digest(claim) == lineage["claim_sha256"] == args.build_claim_sha256)
+        require(document(claim)["reservation"] == reservation)
+
+    generation = outcome["generation"]
+    require(generation["plan_sha256"] == lineage["worker_plan_sha256"])
+    jobs = {}
+    for slot, worker in generation["workers"].items():
+        path = "generation/" + slot
+        observed = status["local_execution"][slot]
+        after, = json.loads(read(path + "/generation.after.json"))
+        attempt = digest(_encode(["offline_container", after["Id"]]))
+        job = digest(_encode([lineage["claim_sha256"], generation["plan_sha256"], slot]))
+        joined = outcome["workers"][slot]
+        jobs[slot] = dict(
+            job_sha256=job, attempt_sha256=attempt, terminal_sha256=digest(read(path + "/result.json")),
+            provider="local", route=observed["route"], runtime=observed["runtime"],
+            image=observed["image"], model_path=observed["model_path"], model=None, cost=None,
+            prompt_sha256=observed["prompt_sha256"], source_sha256=worker["source_sha256"],
+            output_sha256=observed["output_sha256"], joined_source_sha256=joined["content_sha256"],
+            patch_sha256=joined["patch_sha256"], inspection_sha256=worker["observed_inspection_sha256"],
+            seconds=worker["seconds"],
+        )
+    # Project only immutable facts. No clock, new attempt, receipt write or claim.
+    return dict(
+        state="review_required", live_dispatch_authorized=False, scope="original_generation",
+        reservation_sha256=digest(_encode(reservation)), claim_sha256=lineage["claim_sha256"],
+        resumed_from=lineage["resumed_from"], brief_sha256=lineage["brief_sha256"],
+        task_id=generation["task_id"], plan_sha256=generation["plan_sha256"],
+        batch_sha256=generation["batch_sha256"], checkpoint_sha256=outcome["checkpoint_sha256"],
+        join_sha256=args.join_sha256, receipt_sha256=status["receipt_sha256"], jobs=jobs,
+        candidate_executed=outcome["candidate_executed"], tests_executed=outcome["tests_executed"],
+    )
+
+
 def run(args, *, now, expected_generation=None, admission=None):
+    if getattr(args, "invocations", False):
+        require(args.action == "status" and admission is expected_generation is None)
+        require(args.join_sha256 and args.generation_plan_sha256 and args.local_image_sha256
+                and args.build_claim and args.worker_plan and _matches(_SHA256, args.expect_sha256))
+        require(all(getattr(args, key, None) is None for key in (
+            "source_advice", "review_lesson", "lesson_draft", "compare_control", "compare_control_bundle",
+            "test_bundle_sha256", "generated_review_sha256", "execution", "first_pass_evidence")))
     lesson = getattr(args, "review_lesson", None)
     if lesson is None:
         require(getattr(args, "lesson_state_sha256", None) is getattr(args, "approve_review_order", None) is None)
@@ -1237,6 +1293,8 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
         result = _transition(args, now, outcome, compare, old, paired=paired is not None or source_action is not None)
         if admission is not None:
             result = dict(result, **lineage)
+        if getattr(args, "invocations", False):
+            require(result is old and "build_lineage" in old and _encode(old["outcome"]) == _encode(outcome))
         if observe:
             require(result["phase"] == "review_required"
                     or (paired is not None and result["phase"] in {"prioritized", "rolled_back"}))
@@ -1337,6 +1395,8 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
                       quota_scope="historical observation only" if result["budget"] else "offline only")
         if getattr(args, "lesson_draft", None) is not None:
             status["lesson_proposal"] = _repair_observation(args.lesson_draft, read, status, args.manifest_sha256)
+        if getattr(args, "invocations", False):
+            return _invocation_status(args, status, read, inputs, fd)
         if match:
             return status, _match_inputs(read, outcome, lineage["observed_test"], bundle_context)
         return status
