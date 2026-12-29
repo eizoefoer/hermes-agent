@@ -461,6 +461,7 @@ def _build_lineage(args, read, outcome, admission):
         # Historical status accepts copied evidence. A bundle order change
         # must protect the original reservation, never a relocated claim.
         if (admission is not None or getattr(args, "reviewed_comparison_sha256", None) is not None
+                or getattr(args, "review_lesson", None) is not None
                 or getattr(args, "source_advice", None) is not None):
             info = os.fstat(directory)
             require((device, inode) == (info.st_dev, info.st_ino))
@@ -979,7 +980,7 @@ def _lesson_step(action, old, sample, approval):
     return old
 
 
-def _review_lesson(args, result, lineage, read):
+def _review_lesson(args, result, lineage, read, uid):
     """Bind the existing verified join and claim to a private review-only preference."""
     import ast
     import fcntl
@@ -1018,13 +1019,14 @@ def _review_lesson(args, result, lineage, read):
     # Keep the decision outside run evidence. Only the operator of this private
     # profile can change it. A digest is a concurrency guard, never worker authority.
     store = get_hermes_home() / "factory-review-lessons"
+    require(args.run.resolve().parent == args.build_claim.parent.resolve())
     for folder in (args.run.parent, args.state_dir):
         require(not store.resolve().is_relative_to(folder.resolve())
                 and not folder.resolve().is_relative_to(store.resolve()))
     name = Path(sample["scope_sha256"] + ".json")
     with _directory(store) as fd:
         info = os.fstat(fd)
-        require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700)
+        require(info.st_uid == uid and stat.S_IMODE(info.st_mode) == 0o700)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if action == "propose":
             raw = old = None
@@ -1322,7 +1324,7 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             checked = checked_inputs(read, args.manifest_sha256)
             lineage["preview"] = _stage_preview(fd, checked, comparison, page_pin, existing=follow_up)
         if getattr(args, "review_lesson", None) is not None:
-            lineage["review_lesson"] = _review_lesson(args, result, lineage, read)
+            lineage["review_lesson"] = _review_lesson(args, result, lineage, read, get_effective_uid())
         if follow_up:
             # Passing originals bind the plan through the verified join. Correction
             # exports carry their own manifest entry for the same assignment data.
