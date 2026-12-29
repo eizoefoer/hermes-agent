@@ -487,7 +487,7 @@ def _commit_planned_build(
 def resume_planned_build(
     state, *, brief: bytes, plan: bytes, plan_sha256: str, build, expect_sha256: str,
     previous_quota: bytes, quota: bytes, quota_sha256: str, _claim_open=None,
-    _join_inputs_sha256=None, _pro100=None,
+    _join_inputs_sha256=None, _pro100=None, _queued=False,
 ):
     """Continue a held offline reservation once. No new Telegram request.
 
@@ -503,6 +503,7 @@ def resume_planned_build(
     brief_pin = _validate_planned_build(brief, plan, plan_sha256, build)
     root = Path(state)
     require(root.is_absolute() and root.resolve(strict=True) == root)
+    require(type(_queued) is bool and (not _queued or _pro100 is not None))
     if _pro100 is None:
         require(type(quota) is bytes and 0 < len(quota) <= 65536)
         require(type(previous_quota) is bytes and 0 < len(previous_quota) <= 65536)
@@ -529,9 +530,17 @@ def resume_planned_build(
             original = saved["budget"]
             require(original["decision"] == "hold" and original["join_inputs_sha256"] == _join_inputs_sha256)
             require(raw == _encode(_capacity_record(slot, brief_pin, plan_sha256, original, then)))
-            decision, now, _claim_open = locks.enter_context(
+            from hermes_cli.factory_pro100 import verify_queued_resume
+
+            decision, now, current = locks.enter_context(
                 _pro100.reserve(root, brief_pin, _budget_now, held=saved)
             )
+
+            queued = verify_queued_resume(parent, _pro100, brief_pin, saved, now) if _queued else None
+
+            def _claim_open():
+                return (queued is None or queued()) and current()
+
             resumed = _capacity_record(slot, brief_pin, plan_sha256, decision, now)
         else:
             original = _build_budget(previous_quota, digest(previous_quota), then)
@@ -840,7 +849,7 @@ def resume_planned_join(
     state, *, brief: bytes, plan: bytes, plan_sha256: str,
     units: tuple[str, str] | None, expected_tree: str | None, context_sha256: str, factory,
     expect_sha256: str, previous_quota: bytes | None = None, quota: bytes | None = None,
-    quota_sha256: str | None = None, pro100=None,
+    quota_sha256: str | None = None, pro100=None, queued: bool = False,
     local_image_sha256: str | None = None, inspect_local=None, lesson_review_sha256: str | None = None,
 ):
     """Resume one pre-dispatch join hold without another gateway request.
@@ -849,7 +858,9 @@ def resume_planned_join(
     the original inputs (including the same independent review pin for a
     guided worker), the on_hold pin and the two quota observations.
     With pro100, supply the original local binding instead of serialized
-    quota inputs. The claim is spent even if a subsequent worker fails.
+    quota inputs. For queued=True, also require the sealed release binding
+    and its rollover hint. Manual joins retain their original admission path.
+    The claim is spent even if a subsequent worker fails.
     """
     if pro100 is not None:
         pro100.validate_route(state, local_image_sha256, units, quota, quota_sha256, previous_quota)
@@ -858,7 +869,7 @@ def resume_planned_join(
         return resume_planned_build(
             state, brief=brief, plan=plan, plan_sha256=plan_sha256, build=build,
             expect_sha256=expect_sha256, previous_quota=previous_quota, quota=quota,
-            quota_sha256=quota_sha256, _join_inputs_sha256=binding, _pro100=pro100,
+            quota_sha256=quota_sha256, _join_inputs_sha256=binding, _pro100=pro100, _queued=queued,
         )
 
     return _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context_sha256,

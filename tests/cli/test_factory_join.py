@@ -1457,13 +1457,63 @@ def test_generated_join_rejects_invalid_suite_without_state_changes(captured_sui
     assert _snapshot(join.run.parent) == before
 
 
+def _scheduled_rollover(monkeypatch, policy, reservation, held, current):
+    """Exercise the actual empty-schedule tick with synthetic account observations."""
+    from cron import scheduler
+    from hermes_cli import factory_pro100 as pro
+
+    home = policy.root.parent
+    monkeypatch.setattr(scheduler, "_hermes_home", home)
+    monkeypatch.setattr(scheduler, "get_due_jobs", lambda: [])
+    monkeypatch.setattr(pro, "_ROLLOVER", None)
+    monkeypatch.setattr(pro, "_next_check", 0.0)
+    monkeypatch.setattr(pro, "_APPROVED_ROLLOVER", None)
+    row = json.loads(held)
+    brief = reservation.name
+    watch = pro.ReviewedRollover(
+        home, policy, brief, row["plan_sha256"], _digest(held),
+        row["budget"]["join_inputs_sha256"], "e" * 64,
+        int((NOW + timedelta(days=7, hours=1)).timestamp()),
+    )
+    pin = policy.root / (brief + ".hold.sha256")
+    pin.write_text(watch.hold + "\n")
+    pin.chmod(0o600)
+    with pytest.raises(ValueError):
+        pro.bind_reviewed_rollover(watch)
+    info = policy.root.stat()
+    binding = dict(scope="queue-held-local-join-v1", home=str(home), root=str(policy.root),
+                   directory=[info.st_dev, info.st_ino], account=policy.account_sha256,
+                   image=policy.image_sha256, brief=brief, plan=watch.plan, hold=watch.hold,
+                   join_inputs=watch.join_inputs, owner_review=watch.owner_review, expires_at=watch.expires_at)
+    monkeypatch.setattr(pro, "_APPROVED_ROLLOVER", _digest(factory_review._encode(binding)))
+    marker = policy.root / (brief + ".ready." + pro._APPROVED_ROLLOVER)
+    pro.bind_reviewed_rollover(watch)
+    assert scheduler.tick() == 0 and not marker.exists()
+    current.update(now=NOW + timedelta(days=7), used=75)
+    with pytest.raises(ValueError):
+        watch._queue()
+    assert not marker.exists()
+    current["used"] = 0
+    assert not pro.queue_due_rollover(policy.root)
+    assert scheduler.tick() == 0
+    assert marker.is_dir() and not list(marker.iterdir())
+    assert not (reservation / "resume.json").exists()
+    # Rebind against disk as at startup. An existing entry must remain untouched.
+    original = marker.stat()
+    monkeypatch.setattr(pro, "_ROLLOVER", None)
+    pro.bind_reviewed_rollover(watch)
+    assert scheduler.tick() == 0
+    assert marker.stat().st_ino == original.st_ino and marker.stat().st_mtime_ns == original.st_mtime_ns
+    return marker, original
+
+
 @pytest.mark.skipif(
     not hasattr(socket, "SO_PEERCRED") or not hasattr(os, "O_TMPFILE"),
     reason="requires Linux local peer credentials and anonymous files",
 )
 @pytest.mark.parametrize("scenario", [
     "ok", "budgeted", "wrong_image", "failed_worker", "host_mount", "executable", "profile_drift",
-    "reviewed-lesson", "unreviewed-reference", "pro100-ready", "pro100-recovery",
+    "reviewed-lesson", "unreviewed-reference", "pro100-ready", "pro100-recovery", "pro100-queued",
 ])
 def test_operator_local_generation_joins_once_and_verifies_original_workers(directory, join, scenario, monkeypatch):
     from tests.cli.test_factory_review import _local_inspections
@@ -1585,6 +1635,9 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
         checks.clear()
         inputs["lesson_review_sha256"] = lesson["lesson_review_sha256"]
 
+    scheduled = scenario == "pro100-queued"
+    if scheduled:
+        scenario = "pro100-recovery"
     pro100 = None
     if scenario in ("pro100-ready", "pro100-recovery"):
         from hermes_cli.factory_pro100 import LocalPro100
@@ -1645,11 +1698,33 @@ def test_operator_local_generation_joins_once_and_verifies_original_workers(dire
             held = capacity.read_bytes()
             assert held_pins == [_digest(held)]
             assert account_id.encode() not in held
+            if scheduled:
+                marker, original = _scheduled_rollover(monkeypatch, pro100, reservation, held, current)
+                (marker / "unexpected").touch()
+                with pytest.raises(ValueError):
+                    private_preview.resume_planned_join(
+                        join.state_dir, **inputs, pro100=pro100, queued=scheduled, expect_sha256=held_pins[0],
+                    )
+                assert not phases and not (reservation / "resume.json").exists()
+                (marker / "unexpected").unlink()
+                current["used"] = 75
+                with pytest.raises(ValueError):
+                    private_preview.resume_planned_join(
+                        join.state_dir, **inputs, pro100=pro100, queued=True, expect_sha256=held_pins[0],
+                    )
+                assert not phases and not (reservation / "resume.json").exists()
             current.update(now=NOW + timedelta(days=7), used=0)
             checks.clear()
             verdict = private_preview.resume_planned_join(
-                join.state_dir, **inputs, pro100=pro100, expect_sha256=held_pins[0],
+                join.state_dir, **inputs, pro100=pro100, queued=scheduled, expect_sha256=held_pins[0],
             )
+            if scheduled:
+                before = list(phases)
+                with pytest.raises(ValueError):
+                    private_preview.resume_planned_join(
+                        join.state_dir, **inputs, pro100=pro100, queued=scheduled, expect_sha256=held_pins[0],
+                    )
+                assert phases == before and os.path.samestat(marker.stat(), original)
         elif scenario == "pro100-ready":
             operation = submit(pro100=pro100)
         elif scenario == "budgeted":
