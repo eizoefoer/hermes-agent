@@ -23,10 +23,19 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .factory_pilot import is_preview_feedback, matches_private_result
-from .factory_result_bot import _RESERVED, _admits_message, _reply, _reserve_build
+from .factory_pilot import (
+    PREVIEW_READ_REQUESTS,
+    direct_owner_message,
+    is_preview_feedback,
+    matches_private_result,
+)
+from .factory_result_bot import _RESERVED, _admits_message, _reply, _reserve_build, fresh_direct_message
 
 _LOG = logging.getLogger(__name__)
+_USAGE = (
+    "Tap the command below to open the latest reviewed preview. "
+    "You can also type it as a new message without punctuation.\n\n/factory_preview"
+)
 _CAPACITY_HELD = "Private build held for capacity. No work started."
 _UNAVAILABLE = (
     "No prepared build is available. This request started no work. "
@@ -190,7 +199,7 @@ def register(ctx):
         nonlocal pending, last_id
         text = getattr(event, "text", None)
         feedback = is_preview_feedback(text)
-        if not feedback and text not in ("/factory_preview result", "/factory_preview build"):
+        if not feedback and text not in PREVIEW_READ_REQUESTS and text != "/factory_preview build":
             return
         try:
             args = text.partition(" ")[2]
@@ -199,11 +208,20 @@ def register(ctx):
             bot = _direct_bot(source, owner, bot_id)
             if (bot is None or raw.get_bot() is not bot or raw.business_connection_id is not None
                     or text != raw.text
-                    or not _admits_message(raw, owner, ready, result=action == "result",
-                                           named_build=action == "build", feedback=feedback)
-                    or event.internal is not False or event.message_type.value != "command"
+                    or event.internal is not False
                     or type(raw.message_id) is not int or raw.message_id <= last_id
                     or str(raw.message_id) != source.message_id or event.message_id != source.message_id):
+                return
+            if text in PREVIEW_READ_REQUESTS and (event.message_type.value == "text" or action == "result."):
+                # Telegram can deliver pasted slash text without a command entity.
+                # After normal authorized dispatch this may only show static help.
+                if (event.message_type.value not in ("command", "text")
+                        or not fresh_direct_message(raw, ready) or not direct_owner_message(raw, owner)):
+                    return
+                action = "usage"
+            elif (event.message_type.value != "command"
+                  or not _admits_message(raw, owner, ready, result=action == "result",
+                                         named_build=action == "build", feedback=feedback)):
                 return
             last_id = raw.message_id
             pending = (weakref.ref(source), time.monotonic() + 30, action, raw.date.timestamp(),
@@ -229,6 +247,10 @@ def register(ctx):
             # PTB logs complete API parameters and responses at debug level.
             if bot._LOGGER.isEnabledFor(logging.DEBUG):
                 _LOG.warning("Factory owner delivery disabled during transport debug logging")
+                return
+            if action == "usage":
+                await _reply(bot, owner, _USAGE)
+                _LOG.info("Factory owner usage reply confirmed")
                 return
             if action == "feedback":
                 if args == "feedback":
@@ -257,7 +279,14 @@ def register(ctx):
                     await _reply(bot, owner, _RESERVED)
                     _LOG.info("Factory owner build reservation confirmed")
                 return
-            await _reply(bot, owner, "Private preview. " + destination)
+            if action == "":
+                await _reply(bot, owner, "Private preview. " + destination + "\n\n"
+                             "/factory_preview result — open this preview\n"
+                             "/factory_preview feedback — suggest a change for review")
+            elif action == "result":
+                await _reply(bot, owner, "Private preview. " + destination)
+            else:
+                return
         except Exception:
             # Dispatch exceptions can fall through to ordinary agent handling.
             # Never log the transport exception or retry an uncertain send.
@@ -268,7 +297,7 @@ def register(ctx):
     # A command received mid-turn must never steer or interrupt ordinary work.
     # Some busy dispatches bypass the observer and therefore return no result.
     if ctx.register_command(
-        "factory_preview", dispatch, description="Read a private result, leave feedback or request a prepared build",
+        "factory_preview", dispatch, description="Open the Factory preview and see commands",
         busy_policy="dispatch",
     ) is None:
         raise RuntimeError("Factory command unavailable.")

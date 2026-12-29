@@ -1,6 +1,9 @@
 """Owner-only admission and bounded brief. No execution or registration."""
 
 
+PREVIEW_READ_REQUESTS = ("/factory_preview", "/factory_preview result", "/factory_preview result.")
+
+
 def is_preview_feedback(text) -> bool:
     """A short change request for human review only, never a build command."""
     import re
@@ -10,6 +13,22 @@ def is_preview_feedback(text) -> bool:
             re.fullmatch(r"/factory_preview feedback [A-Za-z][A-Za-z0-9 ,.'!?()-]{0,239}", text) is not None
             and not text.endswith(" ")
         )
+    )
+
+
+def direct_owner_message(raw, owner_id: int) -> bool:
+    """Verify the private sender envelope only. This never authorizes an action."""
+    sender = getattr(raw, "from_user", None)
+    chat = getattr(raw, "chat", None)
+    return (
+        getattr(chat, "type", None) == "private"
+        and getattr(sender, "is_bot", None) is False
+        and getattr(sender, "id", None) == getattr(chat, "id", None) == owner_id
+        and getattr(raw, "sender_chat", None) is None
+        and getattr(raw, "forward_origin", None) is None
+        and getattr(raw, "via_bot", None) is None
+        and getattr(raw, "edit_date", None) is None
+        and getattr(raw, "reply_to_message", None) is None
     )
 
 
@@ -35,8 +54,6 @@ def admits_private_build(
         if not is_preview_feedback(command):
             return False
     raw = getattr(event, "raw_message", None)
-    sender = getattr(raw, "from_user", None)
-    chat = getattr(raw, "chat", None)
     source = getattr(event, "source", None)
     return (
         getattr(event, "internal", False) is False
@@ -44,14 +61,7 @@ def admits_private_build(
         and getattr(getattr(source, "platform", None), "value", None) == "telegram"
         and getattr(source, "chat_type", None) == "dm"
         and getattr(source, "user_id", None) == getattr(source, "chat_id", None) == str(owner_id)
-        and getattr(chat, "type", None) == "private"
-        and getattr(sender, "is_bot", None) is False
-        and getattr(sender, "id", None) == getattr(chat, "id", None) == owner_id
-        and getattr(raw, "sender_chat", None) is None
-        and getattr(raw, "forward_origin", None) is None
-        and getattr(raw, "via_bot", None) is None
-        and getattr(raw, "edit_date", None) is None
-        and getattr(raw, "reply_to_message", None) is None
+        and direct_owner_message(raw, owner_id)
         and getattr(raw, "text", None) == getattr(event, "text", None) == command
     )
 

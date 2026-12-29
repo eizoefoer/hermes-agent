@@ -16,10 +16,7 @@ if TYPE_CHECKING:
     from telegram import Bot
 
 
-def _admits_message(
-    message, owner_id: int, ready_at: datetime, *, result: bool = True, named_build: bool = False,
-    feedback: bool = False,
-) -> bool:
+def fresh_direct_message(message, ready_at: datetime) -> bool:
     date = getattr(message, "date", None)
     # Telegram timestamps have whole-second precision. Skip the startup second too.
     if (
@@ -33,6 +30,15 @@ def _admits_message(
         or getattr(message, "external_reply", None) is not None
         or getattr(message, "reply_to_story", None) is not None
     ):
+        return False
+    return True
+
+
+def _admits_message(
+    message, owner_id: int, ready_at: datetime, *, result: bool = True, named_build: bool = False,
+    feedback: bool = False,
+) -> bool:
+    if not fresh_direct_message(message, ready_at):
         return False
     if not any(
         entity.type == "bot_command"
