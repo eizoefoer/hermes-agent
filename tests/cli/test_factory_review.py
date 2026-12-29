@@ -980,3 +980,70 @@ def test_lesson_draft_refuses_unverified_or_mutating_requests(
     with pytest.raises(ValueError):
         _run(command, "prioritize" if defect == "prioritize" else "status", **options)
     assert _snapshot(tmp_path) == before
+
+
+def _lesson_sample(pin, *, findings=None, source=None, scope="a"):
+    return {
+        "scope_sha256": scope * 64,
+        "receipt_sha256": pin * 64,
+        "plan_sha256": pin * 64,
+        "brief_sha256": pin * 64,
+        "findings": findings if findings is not None else {"left": {}, "right": {}},
+        "source_sha256": source,
+    }
+
+
+def test_lesson_lifecycle_requires_matching_approval_and_distinct_samples():
+    step = factory_review._lesson_step
+    rejected = _lesson_sample("b", findings={"left": {"function_call": 1}, "right": {}},
+                              source="c" * 64)
+    shadow_sample = _lesson_sample("d")
+    future = _lesson_sample("e")
+    proposed = step("propose", None, rejected, None)
+    assert proposed["phase"] == "proposed"
+    shadow = step("shadow", proposed, shadow_sample, None)
+    assert shadow["phase"] == "shadow"
+    approval = _digest(factory_review._encode(shadow))
+    active = step("promote", shadow, shadow_sample, approval)
+    assert active["phase"] == "active"
+    assert step("apply", active, future, None) == active
+    rolled_back = step("rollback", active, future, None)
+    assert rolled_back["phase"] == "rolled_back"
+    with pytest.raises(ValueError):
+        step("apply", rolled_back, _lesson_sample("f"), None)
+
+
+def test_lesson_rejects_drift_scope_and_unapproved_transitions():
+    step = factory_review._lesson_step
+    rejected = _lesson_sample("b", findings={"left": {"unsupported_literal": 1}, "right": {}},
+                              source="c" * 64)
+    clean = _lesson_sample("d")
+    proposed = step("propose", None, rejected, None)
+    with pytest.raises(ValueError):
+        step("shadow", proposed, rejected, None)
+    with pytest.raises(ValueError):
+        step("shadow", proposed, _lesson_sample("d", scope="f"), None)
+    flagged = _lesson_sample("d", findings=rejected["findings"])
+    withheld = step("shadow", proposed, flagged, None)
+    assert withheld["eligible"] is False
+    with pytest.raises(ValueError):
+        step("promote", withheld, flagged, _digest(factory_review._encode(withheld)))
+    with pytest.raises(ValueError):
+        step("shadow", proposed, clean, "0" * 64)
+    shadow = step("shadow", proposed, clean, None)
+    approval = _digest(factory_review._encode(shadow))
+    with pytest.raises(ValueError):
+        step("promote", shadow, clean, "0" * 64)
+    with pytest.raises(ValueError):
+        step("promote", shadow, _lesson_sample("e"), approval)
+    active = step("promote", shadow, clean, approval)
+    with pytest.raises(ValueError):
+        step("apply", active, clean, None)
+    with pytest.raises(ValueError):
+        step("apply", active, _lesson_sample("e", scope="f"), None)
+    # A new finding is exactly when the reviewer needs the active check.
+    assert step("apply", active, _lesson_sample("e", findings=rejected["findings"]), None) == active
+    with pytest.raises(ValueError):
+        step("apply", shadow, _lesson_sample("e"), None)
+    with pytest.raises(ValueError):
+        step("rollback", active, _lesson_sample("e"), approval)

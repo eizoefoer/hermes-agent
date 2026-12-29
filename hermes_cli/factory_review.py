@@ -461,6 +461,7 @@ def _build_lineage(args, read, outcome, admission):
         # Historical status accepts copied evidence. A bundle order change
         # must protect the original reservation, never a relocated claim.
         if (admission is not None or getattr(args, "reviewed_comparison_sha256", None) is not None
+                or getattr(args, "review_lesson", None) is not None
                 or getattr(args, "source_advice", None) is not None):
             info = os.fstat(directory)
             require((device, inode) == (info.st_dev, info.st_ino))
@@ -920,7 +921,151 @@ def _source_guidance(args, action, result, lineage, original):
     return updated
 
 
+def _lesson_step(action, old, sample, approval):
+    """One operator's review order. No free text, worker guidance or admission."""
+    def validate(row, origin):
+        keys = {"scope_sha256", "receipt_sha256", "plan_sha256", "brief_sha256"}
+        require(row.keys() == keys | {"findings", "source_sha256"})
+        require(all(_matches(_SHA256, row[key]) for key in keys))
+        require(_matches(_SHA256, row["source_sha256"]) if origin else row["source_sha256"] is None)
+        require(row["findings"].keys() == {"left", "right"})
+        for counts in row["findings"].values():
+            require(counts.keys() <= {"function_call", "unsupported_literal"}
+                    and all(type(n) is int and 1 <= n <= 2048 for n in counts.values()))
+
+    def distinct(first, second):
+        return all(first[key] != second[key] for key in ("brief_sha256", "plan_sha256", "receipt_sha256"))
+
+    validate(sample, action == "propose")
+    require(action == "promote" or approval is None)
+    origin = sample if old is None else old["origin"]
+    validate(origin, True)
+    require(origin["scope_sha256"] == sample["scope_sha256"] and any(origin["findings"].values()))
+    proposed = dict(phase="proposed", origin=origin, scope="static_review_order",
+                    worker_guidance=False, live_dispatch_authorized=False, state="review_required")
+    if old is None:
+        require(action == "propose")
+        return proposed
+    # Reconstruct every predecessor, including the exact scope the owner selected.
+    phase = old["phase"]
+    if phase == "proposed":
+        require(_encode(old) == _encode(proposed))
+        if action == "status":
+            return old
+        require(action == "shadow")
+        comparison = sample
+    else:
+        comparison = old["comparison"]
+    validate(comparison, False)
+    require(distinct(origin, comparison) and comparison["scope_sha256"] == origin["scope_sha256"])
+    shadow = dict(proposed, phase="shadow", comparison=comparison, proposed_from=digest(_encode(proposed)),
+                  eligible=not any(comparison["findings"].values()))
+    if phase == "proposed":
+        return shadow
+    active = dict(shadow, phase="active", approved_review_order_sha256=digest(_encode(shadow)))
+    withdrawn = dict(active, phase="rolled_back", restored_from=digest(_encode(active)))
+    require(_encode(old) == _encode({"shadow": shadow, "active": active, "rolled_back": withdrawn}[phase]))
+    require(phase == "shadow" or shadow["eligible"])
+    if action == "promote":
+        require(phase == "shadow" and shadow["eligible"] and sample == comparison
+                and approval == active["approved_review_order_sha256"])
+        return active
+    if action == "rollback":
+        require(phase == "active")
+        return withdrawn
+    if action == "apply":
+        require(phase == "active" and distinct(sample, origin) and distinct(sample, comparison))
+    else:
+        require(action == "status")
+    return old
+
+
+def _review_lesson(args, result, lineage, read, uid):
+    """Bind the existing verified join and claim to a private review-only preference."""
+    import ast
+    import fcntl
+    from hermes_constants import get_hermes_home
+
+    action = args.review_lesson
+    source = lineage.get("source_review")
+    require((source is not None) == (action == "propose"))
+    plan = document(read("plan"))
+    arms = _arms(plan)
+    require(plan["budget"] == {"generation": 2} and result["budget"] is None)
+    scope, findings = {}, {}
+    for slot, arm in arms.items():
+        require(arm["output_format"] == "function-v1" and "reference" not in arm)
+        scope[slot] = [arm["base"], arm["path"], arm["source_sha256"], arm["output_format"]]
+        joined = _worker_edit(arm, read(f"generation/{slot}/generation.stdout"))
+        require(digest(joined) == result["outcome"]["workers"][slot]["content_sha256"])
+        prefix = arm["source"].encode()
+        addition = joined[len(prefix) + (2 if prefix else 0):]
+        require(0 < len(addition) <= 2048 and addition.isascii())
+        counts = {}
+        for node in ast.walk(ast.parse(addition.decode("ascii"))):
+            if isinstance(node, ast.Call):
+                counts["function_call"] = counts.get("function_call", 0) + 1
+            if isinstance(node, ast.Constant) and (type(node.value) is not int or node.value not in (0, 1)):
+                counts["unsupported_literal"] = counts.get("unsupported_literal", 0) + 1
+        findings[slot] = counts
+    if source is not None:
+        require({k: v for k, v in findings.items() if v} == source["issues"])
+    else:
+        require(result["phase"] == "review_required")
+    sample = dict(scope_sha256=digest(_encode([scope, args.local_image_sha256])),
+                  receipt_sha256=args.expect_sha256, plan_sha256=args.generation_plan_sha256,
+                  brief_sha256=lineage["build_lineage"]["brief_sha256"], findings=findings,
+                  source_sha256=source["source_sha256"] if source else None)
+    # Keep the decision outside run evidence. Only the operator of this private
+    # profile can change it. A digest is a concurrency guard, never worker authority.
+    store = get_hermes_home() / "factory-review-lessons"
+    require(args.run.resolve().parent == args.build_claim.parent.resolve())
+    for folder in (args.run.parent, args.state_dir):
+        require(not store.resolve().is_relative_to(folder.resolve())
+                and not folder.resolve().is_relative_to(store.resolve()))
+    name = Path(sample["scope_sha256"] + ".json")
+    with _directory(store) as fd:
+        info = os.fstat(fd)
+        require(info.st_uid == uid and stat.S_IMODE(info.st_mode) == 0o700)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if action == "propose":
+            raw = old = None
+        else:
+            raw = _read(name, 8192, parent=fd, private=True)
+            old = document(raw)
+            require(_encode(old) == raw)
+            if action != "status" or args.lesson_state_sha256 is not None:
+                require(digest(raw) == args.lesson_state_sha256)
+        updated = _lesson_step(action, old, sample, args.approve_review_order)
+        data = _encode(updated)
+        if updated is not old:
+            require(_save(fd, name, raw, data, exact_mode=True))
+        require(_read(name, 8192, parent=fd, private=True) == data)
+        policy = dict(updated, lesson_state_sha256=digest(data))
+        if action == "apply":
+            checks = sorted({key for issues in updated["origin"]["findings"].values() for key in issues})
+            queue = [dict(slot=k, path=arms[k]["path"],
+                          inspect={key: findings[k][key] for key in checks if key in findings[k]})
+                     for k in sorted(findings)]
+            queue.sort(key=lambda row: -sum(row["inspect"].values()))
+            policy.update(applied_to=sample, review_first=checks, review_queue=queue)
+        return policy
+
+
 def run(args, *, now, expected_generation=None, admission=None):
+    lesson = getattr(args, "review_lesson", None)
+    if lesson is None:
+        require(getattr(args, "lesson_state_sha256", None) is getattr(args, "approve_review_order", None) is None)
+    else:
+        follow = args.action == "follow-up" and lesson == "apply" and args.first_pass_evidence is not None
+        require((args.action == "status" or follow) and expected_generation is admission is None
+                and args.join_sha256 and args.generation_plan_sha256 and args.local_image_sha256
+                and args.build_claim and args.worker_plan and _matches(_SHA256, args.expect_sha256)
+                and (lesson == "propose") == (args.source_advice is not None)
+                and (lesson == "promote") == (args.approve_review_order is not None)
+                and (lesson != "propose" or args.lesson_state_sha256 is None)
+                and not any((args.compare_control, args.compare_control_bundle, args.lesson_review_sha256,
+                             args.execution, args.test_bundle_sha256 and not follow, args.lesson_draft)))
     source = getattr(args, "source_advice", None)
     reviewed_source = getattr(args, "reviewed_source_sha256", None)
     if source is not None:
@@ -1178,6 +1323,8 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
         if args.action in {"preview", "follow-up"}:
             checked = checked_inputs(read, args.manifest_sha256)
             lineage["preview"] = _stage_preview(fd, checked, comparison, page_pin, existing=follow_up)
+        if getattr(args, "review_lesson", None) is not None:
+            lineage["review_lesson"] = _review_lesson(args, result, lineage, read, get_effective_uid())
         if follow_up:
             # Passing originals bind the plan through the verified join. Correction
             # exports carry their own manifest entry for the same assignment data.
