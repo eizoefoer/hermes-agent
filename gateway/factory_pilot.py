@@ -1,6 +1,9 @@
 """Owner-only admission and bounded brief. No execution or registration."""
 
 
+PREVIEW_READ_REQUESTS = ("/factory_preview", "/factory_preview result", "/factory_preview result.")
+
+
 def is_preview_feedback(text) -> bool:
     """A short change request for human review only, never a build command."""
     import re

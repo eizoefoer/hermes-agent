@@ -23,11 +23,15 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .factory_pilot import direct_owner_message, is_preview_feedback, matches_private_result
+from .factory_pilot import (
+    PREVIEW_READ_REQUESTS,
+    direct_owner_message,
+    is_preview_feedback,
+    matches_private_result,
+)
 from .factory_result_bot import _RESERVED, _admits_message, _reply, _reserve_build, fresh_direct_message
 
 _LOG = logging.getLogger(__name__)
-_READ_REQUESTS = ("/factory_preview", "/factory_preview result", "/factory_preview result.")
 _USAGE = (
     "Tap the command below to open the latest reviewed preview. "
     "You can also type it as a new message without punctuation.\n\n/factory_preview"
@@ -195,7 +199,7 @@ def register(ctx):
         nonlocal pending, last_id
         text = getattr(event, "text", None)
         feedback = is_preview_feedback(text)
-        if not feedback and text not in _READ_REQUESTS and text != "/factory_preview build":
+        if not feedback and text not in PREVIEW_READ_REQUESTS and text != "/factory_preview build":
             return
         try:
             args = text.partition(" ")[2]
@@ -208,7 +212,7 @@ def register(ctx):
                     or type(raw.message_id) is not int or raw.message_id <= last_id
                     or str(raw.message_id) != source.message_id or event.message_id != source.message_id):
                 return
-            if text in _READ_REQUESTS and (event.message_type.value == "text" or action == "result."):
+            if text in PREVIEW_READ_REQUESTS and (event.message_type.value == "text" or action == "result."):
                 # Telegram can deliver pasted slash text without a command entity.
                 # After normal authorized dispatch this may only show static help.
                 if (event.message_type.value not in ("command", "text")

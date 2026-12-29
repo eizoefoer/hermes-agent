@@ -5147,6 +5147,7 @@ class TelegramAdapter(BasePlatformAdapter):
         event = self._build_message_event(msg, MessageType.TEXT, update_id=update.update_id)
         event.text = self._clean_bot_trigger_text(event.text)
         event = self._apply_telegram_group_observe_attribution(event)
+        self._bind_factory_transport(event, update, context, msg)
         self._enqueue_text_event(event)
 
     async def _handle_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -5161,9 +5162,18 @@ class TelegramAdapter(BasePlatformAdapter):
         event = self._build_message_event(msg, MessageType.COMMAND, update_id=update.update_id)
         event.text = self._clean_bot_trigger_text(event.text)
         event = self._apply_telegram_group_observe_attribution(event)
-        from gateway.factory_pilot import is_preview_feedback
+        self._bind_factory_transport(event, update, context, msg)
+        await self.handle_message(event)
 
-        if event.text in ("/factory_preview result", "/factory_preview build") or is_preview_feedback(event.text):
+    def _bind_factory_transport(self, event, update, context, msg):
+        # Plain pasted read requests may receive static usage only. Preserve
+        # the original event type and raw Telegram command evidence.
+        from gateway.factory_pilot import PREVIEW_READ_REQUESTS, is_preview_feedback
+
+        if event.text in PREVIEW_READ_REQUESTS or (
+            event.message_type == MessageType.COMMAND
+            and (event.text == "/factory_preview build" or is_preview_feedback(event.text))
+        ):
             from hermes_cli.plugins import get_factory_owner_handler
 
             if get_factory_owner_handler() is not None:
@@ -5190,7 +5200,6 @@ class TelegramAdapter(BasePlatformAdapter):
                     source.profile = None
                     source.profile_route_rejected = False
                     source.delivered_via_upstream_relay = False
-        await self.handle_message(event)
 
     async def _handle_location_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming location/venue pin messages."""
