@@ -19,6 +19,9 @@ from hermes_cli.factory_comparison import digest, document, require
 
 
 _POLICY = "pro100-local-v1"
+# Disabled in this proposal. Only an independently reviewed release may
+# pin one complete follow-up binding. No CLI, environment or config setter.
+_APPROVED_FOLLOW_UP: str | None = None
 _MAX_READ_SECONDS = 10
 _MINUTES, _RESERVE = _WINDOW_POLICY["weekly"]
 
@@ -128,15 +131,9 @@ class LocalPro100:
         return _decision(self.account_sha256, self.image_sha256, window, now), now
 
     @contextmanager
-    def reserve(self, state, brief, clock, *, held=None):
-        """Serialize the weekly check and the existing exclusive claim publication.
-
-        The pilot reserves one pair per account per week. A failed callback
-        spends its claim. A reset timestamp drifting by seconds is not a new
-        week. Keep all existing reservations in the same private root.
-        """
+    def _locked_root(self, state):
         import fcntl
-        from hermes_cli.factory_review import _directory, _read
+        from hermes_cli.factory_review import _directory
 
         require(self.root == Path(state) and self.root.is_absolute())
         with _directory(self.root) as parent:
@@ -144,6 +141,19 @@ class LocalPro100:
             uid = getattr(os, "geteuid", None)
             require(uid is not None and info.st_uid == uid() and not info.st_mode & 0o077)
             fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield parent, info
+
+    @contextmanager
+    def reserve(self, state, brief, clock, *, held=None):
+        """Serialize the weekly check and the existing exclusive claim publication.
+
+        The pilot reserves one pair per account per week. A failed callback
+        spends its claim. A reset timestamp drifting by seconds is not a new
+        week. Keep all existing reservations in the same private root.
+        """
+        from hermes_cli.factory_review import _directory, _read
+
+        with self._locked_root(state) as (parent, info):
             start = time.monotonic()
             decision, now = self.observe(clock)
             if held is not None:
@@ -180,3 +190,65 @@ class LocalPro100:
 
             require(current())
             yield decision, now, current
+
+    def claim_reviewed_follow_up(self, state, *, parent_brief, brief, plan, review_sha256, admission_left):
+        """Spend one exact, release-pinned extension using the ordinary durable claim.
+
+        Requires the original claimed slot in this same account and week.
+        No hold, resume, alternate root or caller-selected capacity is valid.
+        As with the first claim, later execution failure never frees a slot.
+        """
+        from hermes_cli.factory_review import _directory, _encode, _read
+        from hermes_cli.private_preview import _budget_now, _publish_budget_slot
+
+        require(_pin(_APPROVED_FOLLOW_UP) and callable(admission_left))
+        require(all(_pin(k) for k in (parent_brief, brief, plan, review_sha256)) and brief != parent_brief)
+        self.validate_route(state, self.image_sha256, None, None, None, None)
+
+        with self._locked_root(state) as (parent, info):
+            start = time.monotonic()
+            budget, now = self.observe(_budget_now)
+            require(budget["decision"] == "ready" and budget["windows"]["weekly"]["used_percent"] < 80)
+
+            def verify_parent():
+                entries = os.listdir(parent)
+                require({name for name in entries if _pin(name)} == {parent_brief})
+                require(not any(name.startswith(brief + ".") for name in entries))
+                with _directory(Path(parent_brief), parent=parent) as slot:
+                    require("resume.json" not in os.listdir(slot))
+                    raw = _read(Path("capacity.json"), 65536, parent=slot, private=True)
+                    row = document(raw)
+                    location = os.fstat(slot)
+                    require(row["reservation"] == [location.st_dev, location.st_ino])
+                check_record(row)
+                old = row["budget"]
+                require(row["brief_sha256"] == parent_brief and row["phase"] == "claimed"
+                        and row["state"] == "review_required" and row["live_dispatch_authorized"] is False
+                        and row["plan_sha256"] != plan and old["decision"] == "ready"
+                        and old["policy"] == _POLICY and old["account_sha256"] == self.account_sha256
+                        and old["local_image_sha256"] == self.image_sha256
+                        and old["next_reset_at"] == budget["next_reset_at"]
+                        and datetime.fromisoformat(row["assessed_at"]) <= now)
+                binding = dict(scope="one-local-follow-up-v1", root=str(self.root),
+                               directory=[info.st_dev, info.st_ino], account_sha256=self.account_sha256,
+                               local_image_sha256=self.image_sha256, resets_at=old["next_reset_at"],
+                               parent_brief=parent_brief, parent_claim_sha256=digest(raw),
+                               brief=brief, plan=plan, review_sha256=review_sha256)
+                require(digest(_encode(binding)) == _APPROVED_FOLLOW_UP)
+
+            def current():
+                require(admission_left() is True)
+                verify_parent()
+                wall = _budget_now()
+                age = (wall - now).total_seconds()
+                require(os.path.samestat(info, self.root.lstat()) and self.root.resolve(strict=True) == self.root
+                        and 0 <= time.monotonic() - start <= _MAX_READ_SECONDS
+                        and 0 <= age <= _MAX_READ_SECONDS and wall.timestamp() < budget["next_reset_at"])
+
+            verify_parent()
+            # Publish through the exact directory descriptor whose inode was
+            # approved and locked. Never reopen a possibly replaced path here.
+            accepted, pin = _publish_budget_slot(parent, brief, plan, budget, now, admission_left=current)
+            os.fsync(parent)
+            require(accepted is True and _pin(pin))
+            return pin
