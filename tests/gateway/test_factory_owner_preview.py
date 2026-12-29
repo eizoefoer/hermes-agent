@@ -1018,3 +1018,38 @@ def test_review_order_transition_requires_pin_and_preserves_terminal_rollback():
     tampered = dict(active, approved_review_order_sha256='0' * 64)
     with pytest.raises(ValueError):
         review_order_transition(shadow, tampered, 'rollback')
+
+
+@pytest.mark.asyncio
+async def test_named_intake_is_private_immutable_and_separate(owner_feedback_preview, tmp_path, caplog):
+    preview = owner_feedback_preview
+    root = tmp_path / "factory-intake"
+
+    async def command(args, number):
+        preview.send.reset_mock()
+        preview.set_message("feedback " + args, number)
+        preview.observe()
+        await preview.dispatch("feedback " + args)
+        return _protected_reply(preview.send)
+
+    assert "No intake" in await command("Status(sample)", 8)
+    assert not root.exists()
+    goal = "Show a running total."
+    reply = await command("New(sample) " + goal, 9)
+    record, = root.iterdir()
+    raw = record.read_bytes()
+    data = json.loads(raw)
+    assert data["task_id"] == "sample" and data["message_id"] == 9 and data["goal"] == goal
+    assert data["state"] == "review_required" and data["live_dispatch_authorized"] is False
+    assert record.stem == data["intake_sha256"] and hashlib.sha256(raw).hexdigest() in reply
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700 and stat.S_IMODE(record.stat().st_mode) == 0o600
+    assert goal not in reply and "No build started" in reply
+    assert await command("Status(sample)", 10) == reply
+    assert await command("New(sample) " + goal, 11) == reply
+    assert "Nothing replaced" in await command("New(sample) Other goal.", 12)
+    assert record.read_bytes() == raw
+    assert "saved" in await command("New(second) " + goal, 13)
+    assert len(list(root.iterdir())) == 2 and not preview.path.parent.exists()
+    record.write_bytes(raw + b" ")
+    assert "unconfirmed" in await command("Status(sample)", 14)
+    assert goal not in caplog.text
