@@ -199,7 +199,7 @@ class LocalPro100:
         As with the first claim, later execution failure never frees a slot.
         """
         from hermes_cli.factory_review import _directory, _encode, _read
-        from hermes_cli.private_preview import _budget_now, _reserve_planned_build
+        from hermes_cli.private_preview import _budget_now, _publish_budget_slot
 
         require(_pin(_APPROVED_FOLLOW_UP) and callable(admission_left))
         require(all(_pin(k) for k in (parent_brief, brief, plan, review_sha256)) and brief != parent_brief)
@@ -246,8 +246,9 @@ class LocalPro100:
                         and 0 <= age <= _MAX_READ_SECONDS and wall.timestamp() < budget["next_reset_at"])
 
             verify_parent()
-            accepted, pin = _reserve_planned_build(
-                self.root, brief, plan_pin=plan, budget=budget, now=now, admission_left=current,
-            )
+            # Publish through the exact directory descriptor whose inode was
+            # approved and locked. Never reopen a possibly replaced path here.
+            accepted, pin = _publish_budget_slot(parent, brief, plan, budget, now, admission_left=current)
+            os.fsync(parent)
             require(accepted is True and _pin(pin))
             return pin
