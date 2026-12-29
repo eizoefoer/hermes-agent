@@ -364,7 +364,10 @@ def register(ctx):
                     reply = ("Send /factory_preview feedback followed by one short change for this preview "
                              "(up to 240 characters). Use plain English without secrets or personal details. "
                              "Normal chat processing applies. The first request is saved for review. No build starts.")
-                elif _feedback_draft((owner, bot_id, destination), args.partition(" ")[2], released=released):
+                elif _feedback_draft(
+                    (owner, bot_id, destination), args.partition(" ")[2],
+                    **({"released": True} if released else {}),
+                ):
                     reply = "Change request saved for review. No build started."
                 else:
                     reply = "A request already exists for this preview. Nothing was replaced."
