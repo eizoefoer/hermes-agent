@@ -78,6 +78,36 @@ def _read_result():
     return _validated_result()[:3]
 
 
+def _owner_review():
+    """Optional release-owned projection. Never echo artifact text or a private pin."""
+    folder = Path(__file__).parent
+    try:
+        raw = _private_bytes(folder / "review.json", mode=0o400)
+        policy = _private_bytes(folder / "result.json", mode=0o400)
+        row = json.loads(raw)
+        if not isinstance(row, dict) or raw != (json.dumps(row, sort_keys=True) + "\n").encode("ascii"):
+            return None
+        if (set(row) != {"result_sha256", "status_sha256", "rejections", "matched_cases", "lesson", "selection"}
+                or row["result_sha256"] != hashlib.sha256(policy).hexdigest()
+                or not isinstance(row["status_sha256"], str)
+                or not re.fullmatch("[0-9a-f]{64}", row["status_sha256"])
+                or row["lesson"] != "inline-restricted-arithmetic" or row["selection"] != "rolled_back"):
+            return None
+        counts, matched = row["rejections"], row["matched_cases"]
+        if (not isinstance(counts, list) or len(counts) != 2
+                or any(type(n) is not int or not 1 <= n <= 4096 for n in counts)
+                or type(matched) is not int or not 1 <= matched <= 100000):
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return hashlib.sha256(raw).digest(), (
+        f"Review: both first drafts were rejected before execution "
+        f"({counts[0]} and {counts[1]} source issues). The correction matched all {matched} cases.\n"
+        "Lesson for review: use only permitted inputs and operators, without function calls. "
+        "The hint was withdrawn. A future comparison requires separate approval."
+    )
+
+
 def _feedback_draft(binding, request, *, released=False):
     """Keep one private, immutable request per reviewed brief. Never run it."""
     owner, bot, destination, brief = _validated_result(released=released)
@@ -296,6 +326,7 @@ def register(ctx):
         return _validated_result(released=True)[:3] if released else _read_result()
 
     owner, bot_id, destination = current_result()
+    review = _owner_review() if released else None
     ready = datetime.now(timezone.utc)
     pending = None
     last_id = 0
@@ -390,9 +421,12 @@ def register(ctx):
                     _LOG.info("Factory owner build reservation confirmed")
                 return
             if action == "":
-                await _reply(bot, owner, "Private preview. " + destination + "\n\n"
-                             "/factory_preview result — open this preview\n"
-                             "/factory_preview feedback — suggest a change for review")
+                reply = ("Private preview. " + destination + "\n\n"
+                         "/factory_preview result — open this preview\n"
+                         "/factory_preview feedback — suggest a change for review")
+                if review is not None and _owner_review() == review:
+                    reply += "\n\n" + review[1]
+                await _reply(bot, owner, reply)
             elif action == "result":
                 await _reply(bot, owner, "Private preview. " + destination)
             else:
