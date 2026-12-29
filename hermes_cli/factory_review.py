@@ -460,7 +460,8 @@ def _build_lineage(args, read, outcome, admission):
         require(type(device) is int and device >= 0 and type(inode) is int and inode > 0)
         # Historical status accepts copied evidence. A bundle order change
         # must protect the original reservation, never a relocated claim.
-        if admission is not None or getattr(args, "reviewed_comparison_sha256", None) is not None:
+        if (admission is not None or getattr(args, "reviewed_comparison_sha256", None) is not None
+                or getattr(args, "source_advice", None) is not None):
             info = os.fstat(directory)
             require((device, inode) == (info.st_dev, info.st_ino))
         budget = row["budget"]
@@ -836,19 +837,24 @@ def _lesson_delta(control, guided):
                 recommendation="consider_for_review" if recommend else "withhold", **evidence)
 
 
-def _guided_order(action, result, delta, evidence):
-    """Reconstruct the pinned review chain before changing only the operator's test order."""
-    phase = result["phase"]
+def _initial_review(result):
     initial = dict(result, phase="review_required")
     for field in ("prioritized_from", "restored_from", "order_evidence_sha256"):
         initial.pop(field, None)
+    return initial
+
+
+def _review_order(action, result, evidence, *, eligible):
+    """Reconstruct the pinned review chain before changing a private review preference."""
+    phase = result["phase"]
+    initial = _initial_review(result)
     priority = dict(initial, phase="prioritized", prioritized_from=digest(_encode(initial)),
                     order_evidence_sha256=evidence)
     restored = dict(priority, phase="rolled_back", restored_from=digest(_encode(priority)))
     chain = {"review_required": initial, "prioritized": priority, "rolled_back": restored}
     require(_encode(result) == _encode(chain[phase]))
     if phase != "review_required" or action == "prioritize":
-        require(delta["recommendation"] == "consider_for_review")
+        require(eligible)
     if action == "prioritize":
         require(phase == "review_required")
         return priority
@@ -859,7 +865,83 @@ def _guided_order(action, result, delta, evidence):
     return result
 
 
+def _source_guidance(args, action, result, lineage, original):
+    """Attribute an independently reviewed source check. It is not a test comparison."""
+    check_path, check_pin, draft_path, draft_pin = args.source_advice
+    check_raw = _read(Path(check_path), 16384, private=True)
+    draft_raw = _read(Path(draft_path), 8192, private=True)
+    require(digest(check_raw) == check_pin and digest(draft_raw) == draft_pin)
+    check, draft = document(check_raw), document(draft_raw)
+    require(check["state"] == draft["state"] == "review_required" and check["source_gate"] == "rejected")
+    require(draft["live_dispatch_authorized"] is False and all(check[key] is False for key in (
+        "live_dispatch_authorized", "approval_authority", "retry_authorized", "candidate_executed", "tests_executed")))
+    outcome = result["outcome"]
+    generation = outcome["generation"]
+    require(check["receipt_sha256"] == digest(original) and check["join_sha256"] == result["join_sha256"]
+            and check["plan_sha256"] == generation["plan_sha256"] and check["batch_sha256"] == generation["batch_sha256"]
+            and check["workers"].keys() == generation["workers"].keys() == {"left", "right"})
+    advice = check["advice"]
+    text = draft["text"]
+    require(advice["scope"] == "static_review_only" and advice["state"] == "review_required"
+            and advice["applied"] is advice["live_dispatch_authorized"] is False
+            and advice["proposal_sha256"] == draft_pin and advice["lesson_id"] == draft["lesson_id"]
+            and _matches(r"[a-z0-9]+(?:-[a-z0-9]+)*", draft["lesson_id"]) and len(draft["lesson_id"]) <= 80
+            and type(advice["same_build"]) is bool and advice["text"] == text and isinstance(text, str)
+            and text.isprintable() and text.strip() == text and 0 < len(text.encode()) <= 1024)
+    issues = {}
+    for slot, worker in generation["workers"].items():
+        row = check["workers"][slot]
+        require(row["joined_file_sha256"] == outcome["workers"][slot]["content_sha256"])
+        for key in ("output_sha256", "image", "seconds", "model", "route", "cost"):
+            require(_encode(row[key]) == _encode(worker[key]))
+        counts = row["issues"]
+        require(isinstance(counts, dict) and row["source_gate"] == ("rejected" if counts else "needs_review"))
+        require(all(_matches(r"[a-z][a-z0-9_]{0,63}", k) and type(v) is int and 1 <= v <= 2048
+                    for k, v in counts.items()))
+        if counts:
+            issues[slot] = counts
+    slots = advice["slots"]
+    require(isinstance(slots, list) and slots and len(set(slots)) == len(slots) and set(slots) <= issues.keys())
+    pin = digest(_encode(["static_review_only", digest(original), check_pin, draft_pin]))
+    if action != "status":
+        require(args.reviewed_source_sha256 == pin)
+    updated = _review_order(action, result, pin, eligible=bool(slots))
+    lineage["source_review"] = dict(
+        source_sha256=pin, check_sha256=check_pin, original_receipt_sha256=digest(original),
+        issues=issues, source_gate="rejected", scope="static_review_only", same_build=advice["same_build"],
+        candidate_executed=False, tests_executed=False, approval_authority=False, retry_authorized=False,
+        live_dispatch_authorized=False,
+    )
+    lineage["lesson_proposal"] = dict(
+        scope="static_review_only", state="review_required", lesson_id=draft["lesson_id"],
+        proposal_sha256=draft_pin, slots=slots, text=text, live_dispatch_authorized=False,
+    )
+    lineage["reviewer_hints"] = {slot: text for slot in slots} if updated["phase"] == "prioritized" else {}
+    return updated
+
+
 def run(args, *, now, expected_generation=None, admission=None):
+    source = getattr(args, "source_advice", None)
+    reviewed_source = getattr(args, "reviewed_source_sha256", None)
+    if source is not None:
+        from argparse import Namespace
+
+        require(args.action in {"status", "prioritize", "rollback"} and admission is expected_generation is None)
+        require(args.join_sha256 and args.generation_plan_sha256 and args.local_image_sha256 and args.build_claim)
+        require(all(getattr(args, k, None) is None for k in (
+            "lesson_draft", "compare_control", "compare_control_bundle", "control_build_claim", "execution",
+            "test_bundle_sha256", "reviewed_comparison_sha256", "generated_review_sha256")))
+        require(reviewed_source is None if args.action == "status" else _matches(_SHA256, reviewed_source))
+        target = args.state_dir.resolve(strict=True)
+        claim_root = args.build_claim.parent.resolve(strict=True)
+        require(args.run.resolve(strict=True).parent == claim_root)
+        require(not target.is_relative_to(claim_root) and not claim_root.is_relative_to(target))
+        require(args.worker_plan is not None and _matches(_SHA256, args.expect_sha256))
+        require(not any(_matches(_SHA256, part) for part in target.parts))
+        inspection = Namespace(**dict(vars(args), action="status"))
+        return _run_one(inspection, now=now, source_action=args.action)
+    require(reviewed_source is None)
+
     if getattr(args, "lesson_draft", None) is not None:
         require(args.action == "status" and args.manifest_sha256 and args.expect_sha256
                 and getattr(args, "generated_review_sha256", None) and getattr(args, "local_image_sha256", None)
@@ -923,7 +1005,7 @@ def run(args, *, now, expected_generation=None, admission=None):
     return _run_one(inspection, now=now, paired=(args.action, plain, original, workers))
 
 
-def _run_one(args, *, now, expected_generation=None, admission=None, match=False, paired=None):
+def _run_one(args, *, now, expected_generation=None, admission=None, match=False, paired=None, source_action=None):
     """Recheck inputs on every read and serialize same-state operator handoff."""
     get_effective_uid = getattr(os, "geteuid", None)
     if get_effective_uid is None or os.name != "posix":
@@ -1015,7 +1097,7 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             require(old is None)
         if old is not None and "build_lineage" in old:
             require("build_lineage" in lineage and old["build_lineage"] == lineage["build_lineage"])
-        result = _transition(args, now, outcome, compare, old, paired=paired is not None)
+        result = _transition(args, now, outcome, compare, old, paired=paired is not None or source_action is not None)
         if admission is not None:
             result = dict(result, **lineage)
         if observe:
@@ -1073,10 +1155,24 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
                 delta["comparison_sha256"] = order_pin
             else:
                 order_pin = digest(_encode([delta, observed["execution_sha256"]]))
-            result = _guided_order(action, result, delta, order_pin)
+            result = _review_order(action, result, order_pin,
+                                   eligible=delta["recommendation"] == "consider_for_review")
+        if source_action is not None:
+            # Only the detached review changes. The original must still be present,
+            # bound to the same claim and identical apart from the review order chain.
+            require(_read(name, parent=fd, private=True) == raw and len(os.listdir(fd)) == 1)
+            with _directory(args.build_claim.parent / "review") as original_fd:
+                require(not os.path.samestat(os.fstat(fd), os.fstat(original_fd)))
+                require(not os.path.samestat(os.stat(name, dir_fd=fd, follow_symlinks=False),
+                                             os.stat(name, dir_fd=original_fd, follow_symlinks=False)))
+                original = _read(name, parent=original_fd, private=True)
+            initial = _initial_review(result)
+            require(_encode(initial) == original and initial["build_lineage"] == lineage["build_lineage"]
+                    and initial["comparison"] is None and initial["budget"] is None)
+            result = _source_guidance(args, source_action, result, lineage, original)
         encoded = _encode(result)
         if result is not old:
-            _save(fd, name, raw, encoded)
+            _save(fd, name, raw, encoded, exact_mode=source_action is not None)
         require(_read(name, parent=fd) == encoded)
         comparison = result["comparison"]
         if args.action in {"preview", "follow-up"}:
@@ -1092,7 +1188,7 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             order = []
         elif comparison is None:
             order = outcome["selected_tests"]
-            if result["phase"] == "prioritized":
+            if result["phase"] == "prioritized" and source_action is None:
                 fixed = set(lineage["lesson_comparison"]["fixed"])
                 order = sorted(order, key=lambda path: path not in fixed)
         else:

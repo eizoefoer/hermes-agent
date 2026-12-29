@@ -11461,6 +11461,16 @@ def _add_factory_arguments(factory_parser):
         help="Status only. Return an unapproved repair lesson from a verified correction and a private JSON "
              "draft (author, task_id, lesson_id, focus_tags, text). Requires both review pins and local image.",
     )
+    factory_parser.add_argument(
+        "--source-advice", nargs=4, metavar=("CHECK", "CHECK_SHA256", "PROPOSAL", "PROPOSAL_SHA256"),
+        help="Review a pinned static source rejection on a private copy of a generated join receipt. "
+             "Supply the original claim, worker plan, image and current receipt pins. No code runs.",
+    )
+    factory_parser.add_argument(
+        "--reviewed-source-sha256",
+        help="For prioritize or rollback with --source-advice, repeat the source review digest from status. "
+             "Changes the private reviewer hint only, never a worker prompt, test, approval or dispatch.",
+    )
     factory_parser.add_argument("--local-image-sha256", help="Match both CPU workers to a verified image digest (status, preview or follow-up)")
     factory_parser.add_argument(
         "--page-sha256",
