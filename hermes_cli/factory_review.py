@@ -678,6 +678,56 @@ def _first_pass_preview(state, evidence, bundle, outcome, read, page_pin, *, exi
         return _save_capture(state, checked, page_pin, "browser2", existing=existing)
 
 
+def _intake_scope(args, data, name):
+    """Bind the two existing check-context exports without executing repository code."""
+    from hermes_cli.factory_outcome import _GIT_ID, _join_tests, _plan_prompt
+
+    inputs = (args.worker_plan, args.source_preview, args.plan_sha256, args.base, args.context_sha256)
+    if all(item is None for item in inputs):
+        return {}, ()
+    require(all(inputs) and _matches(_GIT_ID, args.base) and _matches(_SHA256, args.context_sha256))
+    plan_raw = _read(args.worker_plan.absolute(), 512 * 1024, private=True)
+    require(digest(plan_raw) == args.plan_sha256)
+    plan = document(plan_raw)
+    arms = _arms(plan)
+    require(plan.keys() == {"arms", "budget", "workers", "state", "live_dispatch_authorized"}
+            and plan["budget"] == {"generation": 2} and type(plan["budget"]["generation"]) is int)
+    raw = _read(args.source_preview.absolute(), private=True)
+    preview = document(raw)
+    brief = document(data)
+    assignments = {item["slot"]: item["paths"] for item in brief["arms"]}
+    changed = {paths[0] for paths in assignments.values()}
+    binding = dict(task_id=brief["task_id"], brief_sha256=digest(data), base=args.base,
+                   preview_sha256=digest(raw))
+    for item in brief["arms"]:
+        arm = arms[item["slot"]]
+        source = arm["source"]
+        require(arm == dict(binding, slot=item["slot"], path=item["paths"][0],
+                            instruction=item["instruction"], output_format="function-v1",
+                            source=source, source_sha256=arm["source_sha256"],
+                            state="review_required", live_dispatch_authorized=False)
+                and "\r" not in source and (not source or source.endswith("\n"))
+                and len(_plan_prompt(arm)) <= 1536)
+    scope = dict(binding, assignments=assignments, context_path="context.json", context_sha256=args.context_sha256)
+    selection = preview["review_plan"]
+    tests = _join_tests(selection, changed)
+    pins, _ = _context_map(raw, scope, selection, plan)
+    require(preview.keys() == (scope.keys() - {"preview_sha256"}) | {
+        "review_plan", "file_sha256", "context_files_sha256", "changed", "state",
+        "tests_executed", "candidate_executed", "live_dispatch_authorized",
+    } and preview["changed"] == sorted(changed) and preview["state"] == "review_required"
+            and all(preview[key] is False for key in ("live_dispatch_authorized", "tests_executed", "candidate_executed"))
+            and all(_matches(_SHA256, pins[path]) for path in selection["affected"] + tests))
+    # Stage the plan last. A partial write can only resume with identical inputs.
+    impact_name = name.with_suffix(".impact.json")
+    plan_name = name.with_suffix(".plan.json")
+    return (dict(plan_sha256=digest(plan_raw), preview_sha256=digest(raw), base=args.base,
+                 context_sha256=args.context_sha256, plan_filename=plan_name.name,
+                 preview_filename=impact_name.name, selected_tests=tests,
+                 pending_reviewers=selection["review"]["pending"]),
+            ((impact_name, raw), (plan_name, plan_raw)))
+
+
 def _prepare_intake(args):
     """Turn independently pinned operator instructions into an inert worker brief."""
     import fcntl
@@ -721,13 +771,16 @@ def _prepare_intake(args):
     # text, identifies the immutable handoff in the operator's review state.
     data = _encode(dict(task_id=task, arms=arms, output_format="function-v1"))
     name = Path("intake-" + digest(raw) + ".json")
+    scope, exports = _intake_scope(args, data, name)
     with _directory(state) as fd:
         info = os.fstat(fd)
         require(info.st_uid == getattr(os, "geteuid")() and stat.S_IMODE(info.st_mode) == 0o700)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         require(_read(intake, 1024, private=True) == raw and _read(instructions, 16384, private=True) == spec_raw)
         _stage_once(fd, name, data)
-    return dict(task_id=task, filename=name.name, sha256=digest(data), intake_sha256=digest(raw),
+        for filename, content in exports:
+            _stage_once(fd, filename, content)
+    return dict(**scope, task_id=task, filename=name.name, sha256=digest(data), intake_sha256=digest(raw),
                 instructions_sha256=digest(spec_raw), state="review_required", live_dispatch_authorized=False)
 
 
