@@ -11943,6 +11943,16 @@ def main():
             parser.add_argument("--expect-sha256", required=True)
             parser.add_argument("--instructions", type=Path, required=True)
             parser.add_argument("--instructions-sha256", required=True)
+            scope = parser.add_argument_group(
+                "Optional source binding", "Supply all five together. Use check-context output and its "
+                "--worker-plan output from the same reviewed base and context.json. Pin the plan independently. "
+                "Private copies are retained for review only. Execution must recheck the repository."
+            )
+            scope.add_argument("--source-preview", type=Path)
+            scope.add_argument("--worker-plan", type=Path)
+            scope.add_argument("--plan-sha256")
+            scope.add_argument("--base")
+            scope.add_argument("--context-sha256")
             parser.add_argument("--state-dir", type=Path, required=True)
         else:
             parser.epilog = "For named tasks see hermes factory prepare-intake --help."

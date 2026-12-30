@@ -1147,3 +1147,93 @@ def test_prepare_intake_cli_pins_private_inputs_and_stages_idempotently(tmp_path
         invoke()
     assert capsys.readouterr().out == ""
     assert staged.read_bytes() == raw
+
+
+def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
+    import hashlib
+
+    from hermes_cli import config
+    from hermes_cli.main import main
+
+    task = "synthetic-task"
+    identity = hashlib.sha256(f"factory-intake-v1:1:2:{task}".encode()).hexdigest()
+    folder = tmp_path / "intake" / identity
+    folder.mkdir(parents=True, mode=0o700)
+    folder.parent.chmod(0o700)
+    intake = folder / f"{identity}.json"
+    intake.write_bytes((json.dumps(dict(task_id=task, intake_sha256=identity, goal="A private goal.",
+        message_id=1, received_at=1.0, state="review_required", live_dispatch_authorized=False),
+        sort_keys=True, allow_nan=False) + "\n").encode())
+    intake.chmod(0o600)
+    operator = tmp_path / "operator"
+    operator.mkdir(mode=0o700)
+    instructions = operator / "instructions.json"
+    spec = dict(intake_sha256=_digest(intake.read_bytes()),
+                left=dict(path="left.py", instruction="Change left."),
+                right=dict(path="right.py", instruction="Change right."))
+    instructions.write_bytes(_encode(spec))
+    instructions.chmod(0o600)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setattr(config, "get_container_exec_info", lambda: None)
+    base_args = ["hermes", "factory", "prepare-intake", "--intake", str(intake),
+                 "--expect-sha256", _digest(intake.read_bytes()), "--instructions", str(instructions),
+                 "--instructions-sha256", _digest(instructions.read_bytes()), "--state-dir", str(state)]
+
+    def invoke(extra):
+        monkeypatch.setattr(sys, "argv", base_args + extra)
+        main()
+        return json.loads(capsys.readouterr().out)
+
+    brief = invoke([])
+    base, context_pin = "a" * 40, "b" * 64
+    source = "def synthetic():\n    return 1\n"
+    files = {name: _digest(source.encode()) for name in ("left.py", "right.py")}
+    files["test_example.py"] = _digest(b"pass\n")
+    preview = dict(base=base, context_path="context.json", context_sha256=context_pin,
+                   changed=["left.py", "right.py"], file_sha256=files,
+                   context_files_sha256=_digest(json.dumps(files, sort_keys=True).encode()),
+                   review_plan=dict(affected=["left.py", "right.py"],
+                       review=dict(pending=["Reviewer"], unmapped=[], unassigned=[]),
+                       tests=dict(selected=["test_example.py"], unmapped=[], full_suite=False)),
+                   state="review_required", tests_executed=False, candidate_executed=False,
+                   live_dispatch_authorized=False, task_id=task, brief_sha256=brief["sha256"],
+                   assignments={"left": ["left.py"], "right": ["right.py"]})
+    preview_path = operator / "preview.json"
+    preview_path.write_bytes((json.dumps(preview, sort_keys=True) + "\n").encode())
+    preview_path.chmod(0o600)
+    preview_pin = _digest(preview_path.read_bytes())
+    plan = dict(arms=[dict(task_id=task, base=base, brief_sha256=brief["sha256"],
+        preview_sha256=preview_pin, slot=slot, path=spec[slot]["path"], source=source,
+        source_sha256=files[spec[slot]["path"]], instruction=spec[slot]["instruction"],
+        output_format="function-v1", state="review_required", live_dispatch_authorized=False)
+        for slot in ("left", "right")], workers=2, budget={"generation": 2},
+        state="review_required", live_dispatch_authorized=False)
+    plan_path = operator / "plan.json"
+    plan_path.write_bytes((json.dumps(plan, sort_keys=True) + "\n").encode())
+    plan_path.chmod(0o600)
+
+    def options():
+        return ["--worker-plan", str(plan_path), "--plan-sha256", _digest(plan_path.read_bytes()),
+                "--source-preview", str(preview_path), "--base", base, "--context-sha256", context_pin]
+
+    result = invoke(options())
+    assert all(result[key] == value for key, value in brief.items())
+    assert result["plan_sha256"] == _digest(plan_path.read_bytes())
+    assert result["preview_sha256"] == preview_pin
+    assert result["selected_tests"] == ["test_example.py"]
+    assert result["pending_reviewers"] == ["Reviewer"]
+    assert source not in json.dumps(result)
+    assert invoke(options()) == result
+    staged = list(state.iterdir())
+    assert any(p.read_bytes() == plan_path.read_bytes() for p in staged if p.is_file())
+    assert any(p.read_bytes() == preview_path.read_bytes() for p in staged if p.is_file())
+    assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in staged if p.is_file())
+    before = _snapshot(state)
+    plan["arms"][0]["instruction"] = "A different assignment."
+    plan_path.write_bytes((json.dumps(plan, sort_keys=True) + "\n").encode())
+    for bad in (options(), ["--worker-plan", str(plan_path)]):
+        with pytest.raises(SystemExit):
+            invoke(bad)
+        assert capsys.readouterr().out == ""
+        assert _snapshot(state) == before
