@@ -1102,3 +1102,49 @@ async def test_named_status_shows_only_current_sealed_build(monkeypatch, tmp_pat
     drifted = await command("Status(sample)", 10)
     assert url not in drifted
     assert goal in drifted and "Next blocker" in drifted and "build unavailable" in drifted
+
+
+def test_named_release_status(monkeypatch, tmp_path):
+    if not hasattr(os, "geteuid") or not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("requires POSIX file ownership checks")
+    plugin_dir = tmp_path / "plugins" / "factory-owner-preview"
+    plugin_dir.mkdir(parents=True, mode=0o700)
+    plugin_dir.chmod(0o700)
+    module = plugin_dir / "__init__.py"
+    module.write_bytes(b"# synthetic plugin\n")
+    module.chmod(0o400)
+    monkeypatch.setattr(plugin, "__file__", str(module))
+    plugin._intake_reply(42, 56, "New(sample) Show a total.", 1, 1.0)
+    plugin._intake_reply(42, 56, "New(other) Show another total.", 2, 2.0)
+    identity = hashlib.sha256(b"factory-intake-v1:42:56:sample").hexdigest()
+    intake = tmp_path / "factory-intake" / identity / (identity + ".json")
+    receipt = hashlib.sha256(intake.read_bytes()).hexdigest()
+    release = "a" * 40
+    record = dict(receipt_sha256=receipt, source_release=release,
+                  plugin_sha256=hashlib.sha256(module.read_bytes()).hexdigest())
+    seal = plugin_dir / "released-task.json"
+    seal.write_bytes((json.dumps(record, sort_keys=True) + "\n").encode())
+    seal.chmod(0o400)
+    binding = plugin._task_release()
+    assert binding == (receipt, release)
+    status = plugin._intake_reply(42, 56, "Status(sample)", 3, 3.0,
+                                  dashboard=True, task_release=binding)
+    assert "Source release" in status and release[:12] in status
+    assert "scope and worker plan need review" not in status
+    other = plugin._intake_reply(42, 56, "Status(other)", 4, 4.0,
+                                 dashboard=True, task_release=binding)
+    assert "Source release" not in other
+    assert "scope and worker plan need review" in other
+    mismatch = plugin._intake_reply(42, 56, "Status(sample)", 5, 5.0,
+                                    dashboard=True, task_release=("b" * 64, release))
+    assert "Source release" not in mismatch
+    assert "scope and worker plan need review" in mismatch
+
+    module.chmod(0o600)
+    module.write_bytes(b"# changed synthetic plugin\n")
+    module.chmod(0o400)
+    assert plugin._task_release() is None
+    drifted = plugin._intake_reply(42, 56, "Status(sample)", 6, 6.0,
+                                   dashboard=True, task_release=plugin._task_release())
+    assert "Source release" not in drifted
+    assert "scope and worker plan need review" in drifted
