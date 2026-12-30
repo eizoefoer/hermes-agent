@@ -341,7 +341,7 @@ def _save_draft(fd, name, data):
 
 _INTAKE_HELP = (
     "New task: /factory_preview feedback New(task-name) Describe one visible outcome.\n"
-    "Check: /factory_preview feedback Status(task-name)\n"
+    "Private dashboard: /factory_preview feedback Status(task-name)\n"
     "Use a unique lowercase name (letters, digits, hyphens, up to 32 characters). "
     "No secrets or personal details. A brief only requests review."
 )
@@ -379,7 +379,7 @@ def _publish_intake(parent, identity, data):
         os.close(fd)
 
 
-def _intake_reply(owner, bot, request, message_id, sent_at):
+def _intake_reply(owner, bot, request, message_id, sent_at, *, dashboard=False, completed=None):
     """Independent of the displayed preview. Message content stays inert."""
     match = re.fullmatch(r"(New|Status)\(([a-z][a-z0-9-]{0,31})\)(?: ([A-Za-z].*))?", request)
     if not match:
@@ -423,6 +423,21 @@ def _intake_reply(owner, bot, request, message_id, sent_at):
             raise ValueError("Mismatched intake")
         if create and row["goal"] != goal:
             return f"Task {task} already exists. Nothing replaced. Choose another name."
+        if not create and dashboard:
+            # The released preview belongs to the previous build. The named
+            # intake is a request only and cannot supply a URL or a completion.
+            build = "Last completed build unavailable. No verified link to display."
+            if completed is not None:
+                receipt, destination = completed
+                build = (f"Last completed build · {receipt[:12]} (separate from this request)\n"
+                         f"Private preview: {destination}\n"
+                         f"Build receipt: {receipt}")
+            return (f"Factory · {task}\n"
+                    f"Current goal — {row['goal']}\n"
+                    "Next blocker — scope and worker plan need review. "
+                    "Execution requires separate approval and capacity.\n"
+                    f"Brief SHA-256: {hashlib.sha256(raw).hexdigest()}\n\n"
+                    f"{build}")
         return (f"Task {task} — saved for review. No build started.\n"
                 f"Brief SHA-256: {hashlib.sha256(raw).hexdigest()}\n"
                 "Next: review scope and worker plan. Execution requires separate approval and capacity.\n"
@@ -714,7 +729,12 @@ def register(ctx):
                              "Normal chat processing applies. The first request is saved for review. No build starts.")
                 elif args.startswith(("feedback New(", "feedback Status(")):
                     try:
-                        reply = _intake_reply(owner, bot_id, args.partition(" ")[2], last_id, sent_at)
+                        completed = None
+                        if (args.startswith("feedback Status(") and lesson is not None
+                                and invocations is not None and _invocation_summary(lesson) == invocations):
+                            completed = (lesson[1]["shadow"]["comparison"]["receipt_sha256"], destination)
+                        reply = _intake_reply(owner, bot_id, args.partition(" ")[2], last_id, sent_at,
+                                              dashboard=released, completed=completed)
                     except (OSError, ValueError, KeyError, TypeError, RecursionError):
                         reply = "Task intake unconfirmed. Check status before submitting again."
                 elif _feedback_draft(
