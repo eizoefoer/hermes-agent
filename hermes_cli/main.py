@@ -11931,7 +11931,22 @@ def main():
         from hermes_cli.config import get_container_exec_info
 
         parser = argparse.ArgumentParser(prog="hermes factory", allow_abbrev=False)
-        _add_factory_arguments(parser)
+        if sys.argv[2:3] == ["prepare-intake"]:
+            parser.description = (
+                "Stage a private function-v1 brief for review. Use the original named intake "
+                "and the digest from the protected owner reply. Instructions must be separately "
+                "reviewed JSON with intake_sha256 (the file digest), left and right. Each slot "
+                "has a path and an instruction. No workers start."
+            )
+            parser.add_argument("action", choices=["prepare-intake"])
+            parser.add_argument("--intake", type=Path, required=True)
+            parser.add_argument("--expect-sha256", required=True)
+            parser.add_argument("--instructions", type=Path, required=True)
+            parser.add_argument("--instructions-sha256", required=True)
+            parser.add_argument("--state-dir", type=Path, required=True)
+        else:
+            parser.epilog = "For named tasks see hermes factory prepare-intake --help."
+            _add_factory_arguments(parser)
         if get_container_exec_info():
             parser.error("run hermes factory inside the configured container")
         return cmd_factory(parser.parse_args(sys.argv[2:]))

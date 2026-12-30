@@ -1081,3 +1081,69 @@ def test_invocations_trace_the_original_reservation_without_changing_it(command,
     with pytest.raises(ValueError):
         _run(command, "review", **opts)
     assert snapshot() == before
+
+
+def test_prepare_intake_cli_pins_private_inputs_and_stages_idempotently(tmp_path, monkeypatch, capsys):
+    import hashlib
+
+    from hermes_cli import config
+    from hermes_cli.main import main
+
+    task = "example-task"
+    identity = hashlib.sha256(f"factory-intake-v1:1:2:{task}".encode()).hexdigest()
+    intake_dir = tmp_path / "intake" / identity
+    intake_dir.mkdir(mode=0o700, parents=True)
+    intake_dir.parent.chmod(0o700)
+    intake = intake_dir / f"{identity}.json"
+    row = dict(task_id=task, intake_sha256=identity, goal="A synthetic private goal.",
+               message_id=3, received_at=1.0, state="review_required", live_dispatch_authorized=False)
+    intake.write_bytes((json.dumps(row, sort_keys=True, allow_nan=False) + "\n").encode())
+    intake.chmod(0o600)
+    pin = _digest(intake.read_bytes())
+    assert pin != identity
+    operator_dir = tmp_path / "operator"
+    operator_dir.mkdir(mode=0o700)
+    instructions = operator_dir / "instructions.json"
+    draft = dict(intake_sha256=pin, left=dict(path="left.py", instruction="Update the left function."),
+                 right=dict(path="right.py", instruction="Update the right function."))
+    instructions.write_bytes(_encode(draft))
+    instructions.chmod(0o600)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setattr(config, "get_container_exec_info", lambda: None)
+
+    def invoke(intake_pin=pin):
+        monkeypatch.setattr(sys, "argv", [
+            "hermes", "factory", "prepare-intake", "--intake", str(intake), "--expect-sha256", intake_pin,
+            "--instructions", str(instructions), "--instructions-sha256", _digest(instructions.read_bytes()),
+            "--state-dir", str(state),
+        ])
+        main()
+        return json.loads(capsys.readouterr().out)
+
+    result = invoke()
+    assert result["task_id"] == task
+    assert result["state"] == "review_required"
+    assert result["live_dispatch_authorized"] is False
+    staged = state / result["filename"]
+    raw = staged.read_bytes()
+    assert result["sha256"] == _digest(raw)
+    brief = json.loads(raw)
+    assert raw == factory_review._encode(brief)
+    assert brief == dict(task_id=task, output_format="function-v1", arms=[
+        dict(slot=slot, paths=[draft[slot]["path"]], instruction=draft[slot]["instruction"])
+        for slot in ("left", "right")
+    ])
+    assert row["goal"] not in raw.decode()
+    assert invoke() == result
+    assert staged.read_bytes() == raw
+
+    with pytest.raises(SystemExit):
+        invoke("0" * 64)
+    assert capsys.readouterr().out == ""
+    draft["right"]["path"] = draft["left"]["path"]
+    instructions.write_bytes(_encode(draft))
+    with pytest.raises(SystemExit):
+        invoke()
+    assert capsys.readouterr().out == ""
+    assert staged.read_bytes() == raw

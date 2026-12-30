@@ -678,6 +678,59 @@ def _first_pass_preview(state, evidence, bundle, outcome, read, page_pin, *, exi
         return _save_capture(state, checked, page_pin, "browser2", existing=existing)
 
 
+def _prepare_intake(args):
+    """Turn independently pinned operator instructions into an inert worker brief."""
+    import fcntl
+    from gateway.factory_pilot import is_preview_feedback
+
+    intake = args.intake.absolute()
+    state = args.state_dir.absolute()
+    instructions = args.instructions.absolute()
+    require(not state.is_relative_to(intake.parent) and not intake.is_relative_to(state)
+            and not instructions.is_relative_to(state) and not instructions.is_relative_to(intake.parent))
+    raw = _read(intake, 1024, private=True)
+    require(digest(raw) == args.expect_sha256)
+    row = document(raw)
+    identity = row["intake_sha256"]
+    task = row["task_id"]
+    require(_matches(_SHA256, identity) and intake.parent.name == identity and intake.name == identity + ".json")
+    require(row.keys() == {"intake_sha256", "task_id", "goal", "message_id", "received_at",
+                           "state", "live_dispatch_authorized"}
+            and row["state"] == "review_required" and row["live_dispatch_authorized"] is False
+            and type(row["message_id"]) is int and row["message_id"] > 0
+            and type(row["received_at"]) is float and row["received_at"] > 0
+            and _matches(r"[a-z][a-z0-9-]{0,31}", task) and _matches(r"[A-Za-z].*", row["goal"])
+            and is_preview_feedback(f"/factory_preview feedback New({task}) {row['goal']}")
+            and raw == (json.dumps(row, sort_keys=True, allow_nan=False) + "\n").encode())
+
+    spec_raw = _read(instructions, 16384, private=True)
+    require(digest(spec_raw) == args.instructions_sha256)
+    spec = document(spec_raw)
+    require(spec.keys() == {"intake_sha256", "left", "right"} and spec["intake_sha256"] == digest(raw))
+    arms = []
+    for slot in ("left", "right"):
+        item = spec[slot]
+        path, text = item["path"], item["instruction"]
+        require(item.keys() == {"path", "instruction"} and _join_path(path) and path.endswith(".py")
+                and isinstance(text, str) and text.strip() and text.isprintable() and len(text.encode()) <= 2048)
+        arms.append(dict(slot=slot, paths=[path], instruction=text))
+    a, b = (Path(arm["paths"][0].lower()) for arm in arms)
+    require(not a.is_relative_to(b) and not b.is_relative_to(a))
+
+    # Keep the exact existing planner schema. The receipt, never the chat
+    # text, identifies the immutable handoff in the operator's review state.
+    data = _encode(dict(task_id=task, arms=arms, output_format="function-v1"))
+    name = Path("intake-" + digest(raw) + ".json")
+    with _directory(state) as fd:
+        info = os.fstat(fd)
+        require(info.st_uid == getattr(os, "geteuid")() and stat.S_IMODE(info.st_mode) == 0o700)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(_read(intake, 1024, private=True) == raw and _read(instructions, 16384, private=True) == spec_raw)
+        _stage_once(fd, name, data)
+    return dict(task_id=task, filename=name.name, sha256=digest(data), intake_sha256=digest(raw),
+                instructions_sha256=digest(spec_raw), state="review_required", live_dispatch_authorized=False)
+
+
 def _follow_up(state, plan, brief, feedback, instructions):
     """Prepare a private brief for review. No chat content becomes an instruction."""
     from gateway.factory_pilot import is_preview_feedback
@@ -1404,7 +1457,7 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
 
 def command(args):
     try:
-        result = run(args, now=datetime.now(timezone.utc))
+        result = _prepare_intake(args) if args.action == "prepare-intake" else run(args, now=datetime.now(timezone.utc))
     except (ValueError, TypeError, AttributeError, OSError, RuntimeError, ImportError,
             KeyError, IndexError, OverflowError):
         raise SystemExit("Factory review refused. Check the run, private directory, pins and phase.") from None
