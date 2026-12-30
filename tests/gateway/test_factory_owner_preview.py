@@ -1055,3 +1055,50 @@ async def test_named_intake_is_private_immutable_and_separate(owner_feedback_pre
     record.write_bytes(raw + b" ")
     assert "unconfirmed" in await command("Status(sample)", 14)
     assert goal not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_named_status_shows_only_current_sealed_build(monkeypatch, tmp_path):
+    import telegram
+
+    monkeypatch.setattr(telegram, "LinkPreviewOptions", NS)
+    plugin_dir = tmp_path / "plugins" / "factory-owner-preview"
+    plugin_dir.mkdir(parents=True, mode=0o700)
+    plugin_dir.chmod(0o700)
+    monkeypatch.setattr(plugin, "__file__", str(plugin_dir / "__init__.py"))
+    url = "https://example.invalid/synthetic-preview"
+    receipt = "a" * 64
+    binding = (b"sealed", {"shadow": {"comparison": {"receipt_sha256": receipt}}})
+    summary = [(b"summary", "Two synthetic workers completed.")]
+    monkeypatch.setattr(plugin, "_lesson_binding", lambda: binding)
+    monkeypatch.setattr(plugin, "_invocation_summary", lambda _: summary[0])
+    monkeypatch.setattr(plugin, "_validated_result", lambda *, released: (42, 56, url, "b" * 64))
+    bindings, bot, event = _registered_preview("feedback")
+
+    async def send_message(**kwargs):
+        return NS(chat=NS(type="private", id=42), text=kwargs["text"], message_id=99,
+                  has_protected_content=kwargs["protect_content"])
+
+    bot.send_message = AsyncMock(side_effect=send_message)
+
+    async def command(text, number):
+        bot.send_message.reset_mock()
+        event.text = event.raw_message.text = "/factory_preview feedback " + text
+        event.message_id = event.source.message_id = str(number)
+        event.raw_message.message_id = number
+        bindings["observe"](event=event)
+        await bindings["command"]("feedback " + text, source=event.source, platform="telegram")
+        return _protected_reply(bot.send_message)
+
+    goal = "Show a running total."
+    await command("New(sample) " + goal, 8)
+    result = await command("Status(sample)", 9)
+    assert goal in result
+    assert "Last completed build" in result
+    assert url in result
+    assert "Next blocker" in result
+    assert receipt in result
+    summary[0] = (b"different", "Changed synthetic summary.")
+    drifted = await command("Status(sample)", 10)
+    assert url not in drifted
+    assert goal in drifted and "Next blocker" in drifted and "build unavailable" in drifted
