@@ -1616,3 +1616,34 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     sources["left.py"] = source.encode()
     (state / scoped["scope_files"][test.name]["filename"]).unlink()
     check_pair()
+
+
+def test_failed_reservation_binds_named_intake_before_and_after_rollover():
+    from hermes_cli.factory_pro100 import _decision
+
+    account, image, context, intake = (c * 64 for c in "abcd")
+    week = timedelta(days=7)
+
+    def row(now, used, resumed=False):
+        window = dict(window_minutes=10080, used_percent=used, resets_at=int((now + week).timestamp()))
+        return dict(assessed_at=now.isoformat(), budget=_decision(account, image, window, now, resumed=resumed))
+
+    check = factory_review._check_failed_reservation
+    ready = row(NOW, 10)
+    with pytest.raises(ValueError):
+        check(ready, None, context, intake)
+    ready["intake_receipt_sha256"] = intake
+    check(ready, None, context, intake)
+    held, recovered = row(NOW, 100), row(NOW + week, 10, True)
+    pin = factory_review._join_inputs_sha256(None, None, context, image, intake_pin=intake)
+    for record in (held, recovered):
+        record["budget"]["join_inputs_sha256"] = pin
+    check(recovered, held, context, intake)
+    for bad_context, bad_intake in ((account, intake), (context, account)):
+        with pytest.raises(ValueError):
+            check(recovered, held, bad_context, bad_intake)
+    with pytest.raises(ValueError):
+        check({"budget": {"decision": "ready"}}, held, context, intake)
+    held["budget"]["join_inputs_sha256"] = account
+    with pytest.raises(ValueError):
+        check(recovered, held, context, intake)
