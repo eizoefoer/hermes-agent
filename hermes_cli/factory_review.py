@@ -753,6 +753,41 @@ def _qualification(args, arm, suite_pins, name):
     return name.with_suffix(".qualification.json"), receipt
 
 
+def _scope_files(args, name, changed, pins, selection, arms):
+    """Freeze inputs for stage-tests. Never resolve a filename from the preview."""
+    from hermes_cli.offline_factory_review_plan import review_plan
+
+    raw = _read(args.context_file, 65536)
+    require(digest(raw) == args.context_sha256)
+    context = document(raw)
+    require(isinstance(context, dict) and context.keys() == {"dependencies", "coverage", "ownership", "approved"})
+    require(context["approved"] == [])
+    expected = review_plan(json.dumps(dict(context, changed=sorted(changed))).encode())
+    require(_encode(expected) == _encode(selection))
+    paths = {item for key in ("dependencies", "coverage") for pair in context[key] for item in pair}
+    paths.update(path for path, _ in context["ownership"])
+    require(paths == pins.keys() and len(paths) <= 128 and "context.json" not in paths)
+    folded = {path.lower() for path in paths}
+    require(len(folded) == len(paths) and all(_join_path(path) for path in paths))
+    for path in folded:
+        require(not any(str(parent) in folded for parent in Path(path).parents))
+
+    supplied = dict(args.scope_file)
+    require(len(supplied) == len(args.scope_file) and supplied.keys() == paths - changed)
+    baseline = {arm["path"]: arm["source"].encode() for arm in arms.values()}
+    result, exports = {}, []
+    for index, path in enumerate(sorted(supplied)):
+        data = _read(Path(supplied[path]), 65536)
+        require(digest(data) == pins[path])
+        filename = name.with_suffix(f".input-{index}.bin")
+        result[path] = dict(filename=filename.name, sha256=pins[path])
+        baseline[path] = data
+        exports.append((filename, data))
+    # The final archive is checked again after the workers change the sources.
+    require(len(_test_tar(baseline)) <= 1 << 20)
+    return result, exports
+
+
 def _intake_scope(args, data, name):
     """Bind the two existing check-context exports without executing repository code."""
     from hermes_cli.factory_outcome import _GIT_ID, _join_tests, _plan_prompt
@@ -762,6 +797,8 @@ def _intake_scope(args, data, name):
                  args.primary_provider, args.primary_model)
     qualify = any(item is not None for item in alternate)
     require(not qualify or (all(alternate) and all(inputs)))
+    snapshot = args.context_file is not None or args.scope_file is not None
+    require(not snapshot or (args.context_file and args.scope_file and all(inputs)))
     if all(item is None for item in inputs):
         return {}, ()
     require(all(inputs) and _matches(_GIT_ID, args.base) and _matches(_SHA256, args.context_sha256))
@@ -801,6 +838,9 @@ def _intake_scope(args, data, name):
     impact_name = name.with_suffix(".impact.json")
     plan_name = name.with_suffix(".plan.json")
     extras, files = {}, [(impact_name, raw)]
+    if snapshot:
+        extras["scope_files"], inputs_for_tests = _scope_files(args, name, changed, pins, selection, arms)
+        files.extend(inputs_for_tests)
     if qualify:
         filename, receipt = _qualification(args, arms[args.qualification_slot], {pins[t] for t in tests}, name)
         extras.update(qualification_filename=filename.name, qualification_sha256=digest(receipt))

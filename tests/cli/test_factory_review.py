@@ -1470,3 +1470,64 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
             invoke(bad)
         assert capsys.readouterr().out == ""
         assert _snapshot(state) == before
+
+    # Re-pin both exports so even a fabricated reviewer has consistent digests.
+    state = tmp_path / "scope"
+    state.mkdir(mode=0o700)
+    base_args[-1] = str(state)
+    plan["arms"][0]["instruction"] = spec["left"]["instruction"]
+    affected = ["consumer.py", "left.py", "right.py"]
+    context = operator / "context.json"
+    private_write(context, _encode(dict(
+        dependencies=[["consumer.py", "left.py"]], approved=[],
+        ownership=[[name, "Reviewer"] for name in affected],
+        coverage=[[name, "test_example.py"] for name in affected],
+    )))
+    context_pin = _digest(context.read_bytes())
+    consumer, test = operator / "consumer.py", operator / "test_example.py"
+    private_write(consumer, b"import left\n")
+    private_write(test, b"pass\n")
+    files[consumer.name] = _digest(consumer.read_bytes())
+    preview.update(context_sha256=context_pin,
+                   context_files_sha256=_digest(json.dumps(files, sort_keys=True).encode()))
+    preview["review_plan"]["affected"] = affected
+
+    def scoped_options(reviewer="Reviewer"):
+        preview["review_plan"]["review"]["pending"] = [reviewer]
+        private_write(preview_path, _encode(preview))
+        for arm in plan["arms"]:
+            arm["preview_sha256"] = _digest(preview_path.read_bytes())
+        private_write(plan_path, _encode(plan))
+        return options() + ["--context-file", str(context), "--scope-file", consumer.name, str(consumer),
+                            "--scope-file", test.name, str(test)]
+
+    def refuse_scope(args):
+        before = _snapshot(state)
+        with pytest.raises(SystemExit):
+            invoke(args)
+        assert capsys.readouterr().out == "" and _snapshot(state) == before
+
+    original = context.read_bytes()
+    private_write(context, _encode(dict(json.loads(original), approved=["Unrelated"])))
+    context_pin = preview["context_sha256"] = _digest(context.read_bytes())
+    refuse_scope(scoped_options())
+    private_write(context, original)
+    context_pin = preview["context_sha256"] = _digest(original)
+    refuse_scope(scoped_options("Other reviewer"))
+    args = scoped_options()
+    refuse_scope(args[:-3])
+    refuse_scope(args + args[-3:])
+    private_write(test, b"wrong\n")
+    refuse_scope(args)
+    private_write(test, b"pass\n")
+    scoped = invoke(args)
+    assert scoped["state"] == "review_required" and scoped["live_dispatch_authorized"] is False
+    assert set(scoped["scope_files"]) == {consumer.name, test.name}
+    for path in (consumer, test):
+        entry = scoped["scope_files"][path.name]
+        staged = state / entry["filename"]
+        assert staged.parent == state and staged.read_bytes() == path.read_bytes()
+        assert stat.S_IMODE(staged.stat().st_mode) == 0o600
+        assert entry == dict(filename=staged.name, sha256=files[path.name])
+    before = _snapshot(state)
+    assert invoke(args) == scoped and _snapshot(state) == before
