@@ -11953,6 +11953,14 @@ def main():
             scope.add_argument("--plan-sha256")
             scope.add_argument("--base")
             scope.add_argument("--context-sha256")
+            snapshot = parser.add_argument_group(
+                "Optional test handoff", "Requires complete source binding. Recompute the review plan from "
+                "the pinned context and retain every test and support file outside the two worker inputs. "
+                "Use returned filenames and hashes with stage-tests. Does not run tests or approve work."
+            )
+            snapshot.add_argument("--context-file", type=Path, help="Original context.json from the reviewed base.")
+            snapshot.add_argument("--scope-file", nargs=2, action="append", metavar=("NAME", "FILE"),
+                                  help="Repeat for each non-worker path in file_sha256. Supply a local file.")
             qualification = parser.add_argument_group(
                 "Optional reviewed alternate", "Requires complete source binding and all five options. "
                 "Use an independently pinned review of this exact worker prompt and a selected test. "
