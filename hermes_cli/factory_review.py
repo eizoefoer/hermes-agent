@@ -1481,7 +1481,7 @@ def _invocation_status(args, status, read, inputs, review):
             seconds=worker["seconds"],
         )
     # Project only immutable facts. No clock, new attempt, receipt write or claim.
-    return dict(
+    report = dict(
         state="review_required", live_dispatch_authorized=False, scope="original_generation",
         reservation_sha256=digest(_encode(reservation)), claim_sha256=lineage["claim_sha256"],
         resumed_from=lineage["resumed_from"], brief_sha256=lineage["brief_sha256"],
@@ -1490,6 +1490,11 @@ def _invocation_status(args, status, read, inputs, review):
         join_sha256=args.join_sha256, receipt_sha256=status["receipt_sha256"], jobs=jobs,
         candidate_executed=outcome["candidate_executed"], tests_executed=outcome["tests_executed"],
     )
+    # _build_lineage verified the ready claim or both sides of a transfer.
+    # Keep older reports byte-compatible and never infer a name from a task ID.
+    if "intake_receipt_sha256" in lineage:
+        report["intake_receipt_sha256"] = lineage["intake_receipt_sha256"]
+    return report
 
 
 def run(args, *, now, expected_generation=None, admission=None):
