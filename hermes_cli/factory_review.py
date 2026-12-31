@@ -700,7 +700,10 @@ def _qualification(args, arm, suite_pins, name):
             and identity["prompt_sha256"] == digest(prompt)
             and all(isinstance(identity[k], str) and identity[k].isprintable() and identity[k].strip()
                     for k in ("primary", "primary_provider", "alternate", "provider", "route", "upstream"))
-            and identity["primary_provider"].strip().casefold() != identity["provider"].strip().casefold()
+            and identity["primary"] == args.primary_model and identity["primary_provider"] == args.primary_provider
+            and args.primary_provider.strip().casefold() not in {
+                identity[k].strip().casefold() for k in ("provider", "upstream", "route")
+            }
             and identity["primary"] != identity["alternate"])
     names = {"candidate.txt", "prompt.txt", "response.json", "attempt.json", "request.started", "preflight.json"}
     require(pins.keys() == names)
@@ -755,7 +758,8 @@ def _intake_scope(args, data, name):
     from hermes_cli.factory_outcome import _GIT_ID, _join_tests, _plan_prompt
 
     inputs = (args.worker_plan, args.source_preview, args.plan_sha256, args.base, args.context_sha256)
-    alternate = (args.qualification_root, args.qualification_review_sha256, args.qualification_slot)
+    alternate = (args.qualification_root, args.qualification_review_sha256, args.qualification_slot,
+                 args.primary_provider, args.primary_model)
     qualify = any(item is not None for item in alternate)
     require(not qualify or (all(alternate) and all(inputs)))
     if all(item is None for item in inputs):
@@ -795,7 +799,7 @@ def _intake_scope(args, data, name):
             and all(_matches(_SHA256, pins[path]) for path in selection["affected"] + tests))
     # Stage the plan last. A partial write can only resume with identical inputs.
     impact_name = name.with_suffix(".impact.json")
-    plan_name = name.with_suffix(".plan.json")
+    plan_name = name.with_suffix(".qualified.plan.json" if qualify else ".plan.json")
     extras, files = {}, [(impact_name, raw)]
     if qualify:
         filename, receipt = _qualification(args, arms[args.qualification_slot], {pins[t] for t in tests}, name)
@@ -862,8 +866,13 @@ def _prepare_intake(args):
             # Plan publication freezes the choice, including no alternate.
             entries = set(os.listdir(fd))
             attachment = name.with_suffix(".qualification.json").name
-            if name.with_suffix(".plan.json").name in entries or attachment in entries:
-                require((attachment in entries) == ("qualification_sha256" in scope))
+            qualified = name.with_suffix(".qualified.plan.json").name
+            if "qualification_sha256" in scope:
+                require(name.with_suffix(".plan.json").name not in entries)
+                if qualified in entries:
+                    require(attachment in entries)
+            else:
+                require(qualified not in entries and attachment not in entries)
         _stage_once(fd, name, data)
         for filename, content in exports:
             _stage_once(fd, filename, content)

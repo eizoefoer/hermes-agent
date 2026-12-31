@@ -1272,7 +1272,8 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
 
     def qualification_options(pin, slot="left"):
         return options() + ["--qualification-root", str(qualification), "--qualification-review-sha256", pin,
-                            "--qualification-slot", slot]
+                            "--qualification-slot", slot, "--primary-model", "primary",
+                            "--primary-provider", "primary-provider"]
 
     review_pin = write_qualification(ident, files["test_example.py"])
     before = _snapshot(state)
@@ -1294,12 +1295,23 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         invoke(options())
     assert capsys.readouterr().out == "" and _snapshot(state) == before
+    attachment = state / qualified["qualification_filename"]
+    attachment.unlink()
+    before = _snapshot(state)
+    for missing in (options(), qualification_options(review_pin)):
+        with pytest.raises(SystemExit):
+            invoke(missing)
+        assert capsys.readouterr().out == "" and _snapshot(state) == before
+    attachment.write_bytes(receipt)
+    attachment.chmod(0o600)
     original_state = state
     state = tmp_path / "invalid"
     state.mkdir(mode=0o700)
     base_args[-1] = str(state)
     before = _snapshot(state)
     for changed, suite, slot in ((dict(ident, primary_provider=ident["provider"]), files["test_example.py"], "left"),
+                                  (dict(ident, primary="different"), files["test_example.py"], "left"),
+                                  (dict(ident, upstream="Primary-Provider"), files["test_example.py"], "left"),
                                   (dict(ident, task_id="other-task"), files["test_example.py"], "left"),
                                   (dict(ident, prompt_sha256="f" * 64), files["test_example.py"], "left"),
                                   (ident, files["test_example.py"], "right"),
