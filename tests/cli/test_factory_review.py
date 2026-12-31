@@ -1346,6 +1346,76 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     assert capsys.readouterr().out == "" and _snapshot(state) == before
     attachment.write_bytes(receipt)
 
+    # The checkpoint and failed input are synthetic, pre-existing operator evidence.
+    review_pin = write_qualification(ident, files["test_example.py"])
+    builds = tmp_path / "builds"
+    slot = builds / brief["sha256"]
+    failed_input = slot / "failed-worker-input"
+    generation = slot / "generated" / "generation"
+    failed_input.mkdir(parents=True, mode=0o700)
+    generation.mkdir(parents=True, mode=0o700)
+    for directory in (builds, slot, failed_input, slot / "generated", generation):
+        directory.chmod(0o700)
+    def private_write(path, raw):
+        path.write_bytes(raw)
+        path.chmod(0o600)
+    claim = b"synthetic capacity receipt\n"
+    batch = b"synthetic generation batch\n"
+    retained = b"def retained():\n    return 3\n"
+    private_write(slot / "capacity.json", claim)
+    private_write(slot / "retained-worker.py.txt", retained)
+    private_write(slot / "generated" / "plan", plan_path.read_bytes())
+    private_write(generation / "generation-batch.json", batch)
+    claim_pin, batch_pin = _digest(claim), _digest(batch)
+    plan_pin = _digest(plan_path.read_bytes())
+    attempt_pin = "c" * 64
+    record = dict(main="1" * 40, claim_sha256=claim_pin,
+                  state="review_required", live_dispatch_authorized=False, retry_authorized=False,
+                  retained_slot="right", failed_slot="left", brief_sha256=brief["sha256"],
+                  plan_sha256=plan_pin, batch_sha256=batch_pin, output_sha256="d" * 64,
+                  file_sha256=_digest(retained), attempt_sha256=attempt_pin)
+    checkpoint = builds / (brief["sha256"] + ".retained.json")
+    private_write(checkpoint, (json.dumps(record, sort_keys=True) + "\n").encode())
+    checkpoint_pin = _digest(checkpoint.read_bytes())
+    packet = (json.dumps(plan["arms"][0], sort_keys=True) + "\n").encode()
+    binding = dict(state="review_required", live_dispatch_authorized=False, retry_authorized=False,
+                   task_id=task, failed_slot="left", retained_slot="right", retained_file_sha256=_digest(retained),
+                   checkpoint_sha256=checkpoint_pin, claim_sha256=claim_pin, attempt_sha256=attempt_pin,
+                   plan_sha256=plan_pin, brief_sha256=brief["sha256"], batch_sha256=batch_pin,
+                   worker_input_sha256=_digest(packet))
+    private_write(failed_input / "worker-input.json", packet)
+    private_write(failed_input / "binding.json", factory_review._encode(binding))
+    recovery_options = qualification_options(review_pin) + [
+        "--failed-builds", str(builds), "--checkpoint-sha256", checkpoint_pin,
+        "--claim-sha256", claim_pin, "--qualification-sha256", qualified["qualification_sha256"]]
+    unqualified = tmp_path / "unqualified"
+    unqualified.mkdir(mode=0o700)
+    base_args[-1] = str(unqualified)
+    before = _snapshot(unqualified)
+    with pytest.raises(SystemExit):
+        invoke(recovery_options)
+    assert capsys.readouterr().out == "" and _snapshot(unqualified) == before
+    base_args[-1] = str(state)
+    recovered = invoke(recovery_options)
+    recovery = recovered["recovery"]
+    assert recovery["failed_slot"] == "left" and recovery["retained_slot"] == "right"
+    assert recovery["checkpoint_sha256"] == checkpoint_pin
+    assert recovery["retry_authorized"] is recovery["live_dispatch_authorized"] is False
+    before = _snapshot(state)
+    assert invoke(recovery_options) == recovered and _snapshot(state) == before
+    evidence_before = _snapshot(builds)
+    for path in (checkpoint, slot / "capacity.json", slot / "retained-worker.py.txt",
+                 failed_input / "worker-input.json", failed_input / "binding.json",
+                 slot / "generated" / "plan", generation / "generation-batch.json"):
+        raw = path.read_bytes()
+        path.write_bytes(raw + b" ")
+        altered = _snapshot(builds)
+        with pytest.raises(SystemExit):
+            invoke(recovery_options)
+        assert capsys.readouterr().out == "" and _snapshot(state) == before and _snapshot(builds) == altered
+        path.write_bytes(raw)
+    assert _snapshot(builds) == evidence_before
+
     before = _snapshot(state)
     plan["arms"][0]["instruction"] = "A different assignment."
     plan_path.write_bytes((json.dumps(plan, sort_keys=True) + "\n").encode())
