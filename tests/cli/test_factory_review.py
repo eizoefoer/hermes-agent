@@ -996,7 +996,10 @@ def _lesson_sample(pin, *, findings=None, source=None, scope="a"):
     }
 
 
-def test_lesson_lifecycle_requires_matching_approval_and_distinct_samples():
+def test_lesson_lifecycle_requires_matching_approval_and_distinct_samples(monkeypatch):
+    # The offline operator has the Factory wheel but no gateway dependencies.
+    monkeypatch.setitem(sys.modules, "gateway", None)
+    monkeypatch.setitem(sys.modules, "gateway.factory_pilot", None)
     step = factory_review._lesson_step
     rejected = _lesson_sample("b", findings={"left": {"function_call": 1}, "right": {}},
                               source="c" * 64)

@@ -1361,7 +1361,7 @@ def _lesson_step(action, old, sample, approval):
                   eligible=not any(comparison["findings"].values()))
     if phase == "proposed":
         return shadow
-    from gateway.factory_pilot import review_order_transition
+    from hermes_cli.factory_feedback import review_order_transition
 
     if action == "apply":
         require(phase == "active" and distinct(sample, origin) and distinct(sample, comparison))
