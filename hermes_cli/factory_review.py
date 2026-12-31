@@ -678,11 +678,90 @@ def _first_pass_preview(state, evidence, bundle, outcome, read, page_pin, *, exi
         return _save_capture(state, checked, page_pin, "browser2", existing=existing)
 
 
+def _qualification(args, arm, suite_pins, name):
+    """Bind a trusted prior review to one exact prompt. No transport or retry authority."""
+    from hermes_cli.factory_outcome import _plan_prompt
+
+    root = args.qualification_root.absolute()
+    pin = args.qualification_review_sha256
+    raw = _read(root / "review.json", 65536, private=True)
+    require(digest(raw) == pin)
+    review = document(raw)
+    binding = review["binding"]
+    identity = binding["identity"]
+    pins = binding["transport_sha256"]
+    require(review["independent"] is True and review["passed"] is True
+            and isinstance(review["reviewer"], str) and review["reviewer"].strip()
+            and review["suite_sha256"] in suite_pins
+            and binding.keys() == {"identity", "phase", "transport_sha256"}
+            and binding["phase"] == "qualification")
+    prompt = _plan_prompt(arm)
+    require(identity["task_id"] == arm["task_id"] and identity["slot"] == arm["slot"]
+            and identity["prompt_sha256"] == digest(prompt)
+            and all(isinstance(identity[k], str) and identity[k].isprintable() and identity[k].strip()
+                    for k in ("primary", "primary_provider", "alternate", "provider", "route", "upstream"))
+            and identity["primary"] == args.primary_model and identity["primary_provider"] == args.primary_provider
+            and args.primary_provider.strip().casefold() not in {
+                identity[k].strip().casefold() for k in ("provider", "upstream", "route")
+            }
+            and identity["primary"] != identity["alternate"])
+    names = {"candidate.txt", "prompt.txt", "response.json", "attempt.json", "request.started", "preflight.json"}
+    require(pins.keys() == names)
+    evidence = {key: _read(root / key, private=True) for key in names}
+    require(all(digest(data) == pins[key] for key, data in evidence.items())
+            and evidence["prompt.txt"] == prompt and evidence["request.started"] == b"reserved once\n")
+    expected = dict(phase="qualification", identity=identity)
+    attempt = document(evidence["attempt.json"])
+    response = document(evidence["response.json"])
+    preflight = document(evidence["preflight.json"])
+    model = identity["alternate"]
+    require(preflight["route"] == identity["route"] and preflight["model"]["id"] == model
+            and preflight["endpoint_model"] == model and preflight["key"]["authentication_state"] == "authenticated"
+            and preflight["key"]["capacity_state"] == "healthy")
+    for row in (attempt, response):
+        require(_encode(row["binding"]) == _encode(expected) and row["requested_model"] == model
+                and row["route"] == identity["route"] and row["provider_allow_fallbacks"] is False
+                and row["tools"] == [])
+    require(attempt["public_synthetic_only"] is True and attempt["prompt_sha256"] == digest(prompt)
+            and type(attempt["attempts"]) is int and attempt["attempts"] == 1
+            and type(attempt["retry_allowance"]) is int and attempt["retry_allowance"] == 0)
+    usage = response["usage"]
+    costs = usage["cost_details"]
+    require({"upstream_inference_cost", "upstream_inference_prompt_cost",
+             "upstream_inference_completions_cost"} <= costs.keys()
+            and all(type(v) in (int, float) and v == 0 for v in (usage["cost"], *costs.values()))
+            and usage["is_byok"] is False
+            and all(type(usage[k]) is int and usage[k] >= 0 for k in ("prompt_tokens", "completion_tokens", "total_tokens"))
+            and usage["prompt_tokens"] + usage["completion_tokens"] == usage["total_tokens"])
+    choice, = response["choices"]
+    message = choice["message"]
+    require(response["status"] == 200 and response["transport_validated"] is True
+            and response["resolved_model"] == model and response["provider"] == identity["upstream"]
+            and response["failure"] is None and response["generated_code_executed"] is False
+            and response["state"] == "review_required" and response["live_dispatch_authorized"] is False
+            and isinstance(response["response_id"], str) and response["response_id"].strip()
+            and choice["finish_reason"] == "stop" and message["role"] == "assistant"
+            and not any(message.get(k) for k in ("tool_calls", "function_call", "refusal"))
+            and message["content"].strip() and message["content"].encode() == evidence["candidate.txt"]
+            and response["candidate_sha256"] == pins["candidate.txt"])
+    packet = (json.dumps(arm, sort_keys=True) + "\n").encode()
+    receipt = _encode(dict(task_id=arm["task_id"], slot=arm["slot"], brief_sha256=arm["brief_sha256"],
+                           plan_sha256=args.plan_sha256, worker_input_sha256=digest(packet),
+                           prompt_sha256=digest(prompt), qualification_review_sha256=pin,
+                           response_sha256=pins["response.json"], suite_sha256=review["suite_sha256"],
+                           state="review_required", retry_authorized=False, live_dispatch_authorized=False))
+    return name.with_suffix(".qualification.json"), receipt
+
+
 def _intake_scope(args, data, name):
     """Bind the two existing check-context exports without executing repository code."""
     from hermes_cli.factory_outcome import _GIT_ID, _join_tests, _plan_prompt
 
     inputs = (args.worker_plan, args.source_preview, args.plan_sha256, args.base, args.context_sha256)
+    alternate = (args.qualification_root, args.qualification_review_sha256, args.qualification_slot,
+                 args.primary_provider, args.primary_model)
+    qualify = any(item is not None for item in alternate)
+    require(not qualify or (all(alternate) and all(inputs)))
     if all(item is None for item in inputs):
         return {}, ()
     require(all(inputs) and _matches(_GIT_ID, args.base) and _matches(_SHA256, args.context_sha256))
@@ -721,11 +800,18 @@ def _intake_scope(args, data, name):
     # Stage the plan last. A partial write can only resume with identical inputs.
     impact_name = name.with_suffix(".impact.json")
     plan_name = name.with_suffix(".plan.json")
-    return (dict(plan_sha256=digest(plan_raw), preview_sha256=digest(raw), base=args.base,
+    extras, files = {}, [(impact_name, raw)]
+    if qualify:
+        filename, receipt = _qualification(args, arms[args.qualification_slot], {pins[t] for t in tests}, name)
+        extras.update(qualification_filename=filename.name, qualification_sha256=digest(receipt))
+        plan_name = name.with_suffix(f".qualified-{digest(receipt)}.plan.json")
+        files.append((filename, receipt))
+    files.append((plan_name, plan_raw))
+    return (dict(**extras, plan_sha256=digest(plan_raw), preview_sha256=digest(raw), base=args.base,
                  context_sha256=args.context_sha256, plan_filename=plan_name.name,
                  preview_filename=impact_name.name, selected_tests=tests,
                  pending_reviewers=selection["review"]["pending"]),
-            ((impact_name, raw), (plan_name, plan_raw)))
+            tuple(files))
 
 
 def _prepare_intake(args):
@@ -777,6 +863,17 @@ def _prepare_intake(args):
         require(info.st_uid == getattr(os, "geteuid")() and stat.S_IMODE(info.st_mode) == 0o700)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         require(_read(intake, 1024, private=True) == raw and _read(instructions, 16384, private=True) == spec_raw)
+        if exports:
+            # Plan publication freezes the choice, including no alternate.
+            entries = set(os.listdir(fd))
+            attachment = name.with_suffix(".qualification.json").name
+            qualified = {entry for entry in entries if entry.startswith(name.stem + ".qualified-")}
+            if "qualification_sha256" in scope:
+                require(name.with_suffix(".plan.json").name not in entries)
+                if qualified:
+                    require(qualified == {scope["plan_filename"]} and attachment in entries)
+            else:
+                require(not qualified and attachment not in entries)
         _stage_once(fd, name, data)
         for filename, content in exports:
             _stage_once(fd, filename, content)
