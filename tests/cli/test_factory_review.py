@@ -1546,7 +1546,7 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     offer, resume_build = Mock(return_value=False), Mock(return_value=False)
     monkeypatch.setattr(private_preview, "serve_planned_build", offer)
     monkeypatch.setattr(private_preview, "resume_planned_build", resume_build)
-    quota = _encode(quota_receipt())
+    quota = _encode(quota_receipt(account_id="fixture-only"))
     image = _IMAGE.removeprefix("sha256:")
     sources = {arm["path"]: arm["source"].encode() for arm in plan["arms"]}
 
@@ -1583,6 +1583,23 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     binding = offer.call_args.kwargs["_join_hold"][0]
     assert binding == resume_build.call_args.kwargs["_join_inputs_sha256"]
     assert binding != factory_review._join_inputs_sha256(None, None, context_pin, image)
+    if sys.platform == "linux":
+        # Exercise real no-replace publication, without a socket or worker.
+        root = tmp_path / "ready"
+        root.mkdir(mode=0o700)
+        monkeypatch.setattr(private_preview, "_budget_now", lambda: NOW)
+        callback = Mock()
+        def publish():
+            return private_preview._commit_planned_build(
+                Mock(), root, inputs["brief"], scoped["sha256"], scoped["plan_sha256"].encode(),
+                callback, quota, _digest(quota), join_hold=offer.call_args.kwargs["_join_hold"],
+            )
+        accepted, claim_sha = publish()
+        record = (root / scoped["sha256"] / "capacity.json").read_bytes()
+        assert accepted and _digest(record) == claim_sha
+        assert json.loads(record)["intake_receipt_sha256"] == receipt_pin
+        assert publish() == (False, None)
+        callback.assert_called_once_with(inputs["brief"], claim=("capacity.json", claim_sha))
     inputs["named_intake"] = (namespace, "d" * 64)
     check_pair()
     inputs["named_intake"] = (namespace, receipt_pin)

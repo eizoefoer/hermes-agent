@@ -275,7 +275,7 @@ def run_connected_preview(state, *, owner_id, reviewer):
         return outcome
 
 
-def _publish_budget_slot(parent, brief_pin, plan_pin, budget, now, *, admission_left):
+def _publish_budget_slot(parent, brief_pin, plan_pin, budget, now, *, admission_left, intake_pin=None):
     """Install a complete reservation or leave the brief key untouched."""
     import ctypes
     from contextlib import suppress
@@ -294,7 +294,7 @@ def _publish_budget_slot(parent, brief_pin, plan_pin, budget, now, *, admission_
     os.mkdir(temporary, mode=0o700, dir_fd=parent)
     with _directory(Path(temporary), parent=parent) as slot:
         try:
-            record = _capacity_record(slot, brief_pin, plan_pin, budget, now)
+            record = _capacity_record(slot, brief_pin, plan_pin, budget, now, intake_pin=intake_pin)
             encoded = _encode(record)
             _save(slot, Path("capacity.json"), None, encoded)
             # Flushing the staged receipt may outlast the owner offer.
@@ -319,7 +319,7 @@ def _publish_budget_slot(parent, brief_pin, plan_pin, budget, now, *, admission_
                     os.rmdir(temporary, dir_fd=parent)
 
 
-def _reserve_planned_build(state, brief_pin, *, plan_pin, budget, now, admission_left):
+def _reserve_planned_build(state, brief_pin, *, plan_pin, budget, now, admission_left, intake_pin=None):
     state = Path(state)
     if not state.is_absolute() or state.resolve(strict=True) != state:
         raise ValueError("private delivery root required")
@@ -331,7 +331,7 @@ def _reserve_planned_build(state, brief_pin, *, plan_pin, budget, now, admission
         receipt_pin = None
         if budget is not None:
             accepted, receipt_pin = _publish_budget_slot(
-                fd, brief_pin, plan_pin, budget, now, admission_left=admission_left,
+                fd, brief_pin, plan_pin, budget, now, admission_left=admission_left, intake_pin=intake_pin,
             )
         else:
             if admission_left is not None:
@@ -420,15 +420,22 @@ def _build_budget(raw, pin, now):
     return dict(decision, receipt_sha256=pin)
 
 
-def _capacity_record(slot, brief_pin, plan_pin, budget, now):
+def _capacity_record(slot, brief_pin, plan_pin, budget, now, *, intake_pin=None):
     # A copied hold must not create a second place to claim the same work.
     location = os.fstat(slot)
-    return dict(
+    record = dict(
         reservation=[location.st_dev, location.st_ino],
         brief_sha256=brief_pin, plan_sha256=plan_pin, budget=budget,
         phase="waiting_for_capacity" if budget["decision"] == "hold" else "claimed",
         assessed_at=now.isoformat(), state="review_required", live_dispatch_authorized=False,
     )
+    if intake_pin is not None:
+        from hermes_cli.factory_outcome import _matches, _SHA256
+
+        if budget["decision"] != "ready" or not _matches(_SHA256, intake_pin):
+            raise ValueError("invalid ready intake binding")
+        record["intake_receipt_sha256"] = intake_pin
+    return record
 
 
 def _commit_planned_build(
@@ -460,6 +467,9 @@ def _commit_planned_build(
         accepted, receipt_pin = _reserve_planned_build(
             state, brief_pin, plan_pin=pin.decode("ascii"), budget=budget, now=now,
             admission_left=check,
+            # Holds already commit to the receipt in join_inputs_sha256.
+            intake_pin=(join_hold[2] if join_hold and len(join_hold) == 3 and budget["decision"] == "ready"
+                        else None),
         )
     status = b"accepted" if accepted else b"reserved"
     if accepted and budget is not None and budget["decision"] == "hold":
@@ -756,6 +766,8 @@ def serve_planned_build(
     if not isinstance(update, tuple) or len(update) != 2:
         raise ValueError("expected one independently pinned quota update")
     fresh, fresh_pin = update
+    if _check_intake is not None:
+        _check_intake()
     return resume_planned_build(
         state, brief=brief, plan=plan, plan_sha256=plan_sha256, build=build,
         expect_sha256=hold_pin, previous_quota=quota, quota=fresh, quota_sha256=fresh_pin,
@@ -844,10 +856,13 @@ def serve_planned_join(
         raise ValueError("named intake requires a budgeted offer")
 
     def offer(build, binding, check_intake):
+        hold = (binding, on_hold) if quota is not None or pro100 is not None else None
+        if named_intake is not None:
+            hold = (binding, on_hold, named_intake[1])
         return serve_planned_build(
             directory, state, gateway_pid=gateway_pid, brief=brief, plan=plan, plan_sha256=plan_sha256,
             build=build, timeout=timeout, quota=quota, quota_sha256=quota_sha256, recovery=recovery,
-            _join_hold=(binding, on_hold) if quota is not None or pro100 is not None else None,
+            _join_hold=hold,
             _pro100=pro100, _check_intake=check_intake,
         )
 
@@ -937,16 +952,13 @@ def _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context
 
     intake_pin = None
     if named_intake is not None:
-        require(generate and lesson_review_sha256 is None)
+        require(generate and lesson_review_sha256 is None and type(named_intake) is tuple)
         prepared, intake_pin = named_intake
         require(_matches(_SHA256, intake_pin))
 
     def check_intake():
-        import json
-
         receipt = factory_review._prepare_intake(prepared, existing=True)
-        encoded = (json.dumps(receipt, sort_keys=True, allow_nan=False) + "\n").encode()
-        require(digest(encoded) == intake_pin and receipt["sha256"] == brief_pin
+        require(factory_review._intake_pin(receipt) == intake_pin and receipt["sha256"] == brief_pin
                 and receipt["plan_sha256"] == plan_sha256 and receipt["context_sha256"] == context_sha256)
 
     def check_inputs():

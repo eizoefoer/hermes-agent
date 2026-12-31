@@ -496,6 +496,13 @@ def _build_lineage(args, read, outcome, admission, previous=None):
             require(worker["image"] == "sha256:" + claim["budget"]["local_image_sha256"])
     lineage = dict(claim_sha256=claim_pin, worker_plan_sha256=worker_pin,
                    brief_sha256=joined["brief_sha256"], resumed_from=claim.get("resumed_from"))
+    if not resumed:
+        ready_pin = claim.get("intake_receipt_sha256")
+        if admission is not None:
+            require(ready_pin == getattr(args, "intake_receipt_sha256", None))
+        if "intake_receipt_sha256" in claim:
+            require(generation_pin is not None and _matches(_SHA256, ready_pin))
+            lineage["intake_receipt_sha256"] = ready_pin
     # Earlier claims bind only the worker plan. A transferred join must
     # match both halves of its stronger binding or fail without a verdict.
     key = "join_inputs_sha256"
@@ -864,7 +871,12 @@ def _intake_scope(args, data, name):
             tuple(files))
 
 
-def _match_failed_assignment(args, qualification):
+def _intake_pin(receipt):
+    """Hash the same bytes the prepare-intake operator captured on stdout."""
+    return digest((json.dumps(receipt, sort_keys=True, allow_nan=False) + "\n").encode())
+
+
+def _match_failed_assignment(args, qualification, *, intake_pin=None):
     """Match sealed evidence after the operator has verified the original attempt.
 
     The caller must retain the qualification pin before generation and obtain the
@@ -914,7 +926,10 @@ def _match_failed_assignment(args, qualification):
             data = _read(Path(name), 65536, parent=slot, private=True)
             row = document(data)
             expected = _capacity_record(slot, brief, args.plan_sha256, row["budget"],
-                                        datetime.fromisoformat(row["assessed_at"]))
+                                        datetime.fromisoformat(row["assessed_at"]),
+                                        intake_pin=row.get("intake_receipt_sha256"))
+            if "intake_receipt_sha256" in row:
+                require(row["intake_receipt_sha256"] == intake_pin)
             if previous is not None:
                 expected["resumed_from"] = previous
             require(expected["phase"] == phase and data == _encode(expected))
@@ -1030,12 +1045,13 @@ def _prepare_intake(args, *, existing=False):
         _stage_once(fd, name, data, existing=matching or existing)
         for filename, content in exports:
             _stage_once(fd, filename, content, existing=matching or existing)
+        result = dict(**scope, task_id=task, filename=name.name, sha256=digest(data), intake_sha256=digest(raw),
+                      instructions_sha256=digest(spec_raw), state="review_required", live_dispatch_authorized=False)
         if matching:
             receipt = _read(Path(scope["qualification_filename"]), parent=fd, private=True)
             require(digest(receipt) == args.qualification_sha256)
-            scope["recovery"] = _match_failed_assignment(args, document(receipt))
-    return dict(**scope, task_id=task, filename=name.name, sha256=digest(data), intake_sha256=digest(raw),
-                instructions_sha256=digest(spec_raw), state="review_required", live_dispatch_authorized=False)
+            result["recovery"] = _match_failed_assignment(args, document(receipt), intake_pin=_intake_pin(result))
+    return result
 
 
 def _follow_up(state, plan, brief, feedback, instructions):
