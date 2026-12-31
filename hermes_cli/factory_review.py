@@ -876,6 +876,27 @@ def _intake_pin(receipt):
     return digest((json.dumps(receipt, sort_keys=True, allow_nan=False) + "\n").encode())
 
 
+def _check_failed_reservation(claim, held, context_pin, intake_pin):
+    """Require the same named Pro reservation as the foreground join."""
+    from hermes_cli.factory_pro100 import check_record
+
+    if held is not None:
+        check_record(held)
+    check_record(claim, held)
+    budget = claim["budget"]
+    if "policy" not in budget:
+        # Older review-only records have no local account or image binding.
+        return
+    require(_matches(_SHA256, intake_pin))
+    if held is None:
+        require(budget["decision"] == "ready" and claim.get("intake_receipt_sha256") == intake_pin)
+    else:
+        expected = _join_inputs_sha256(None, None, context_pin, budget["local_image_sha256"],
+                                       intake_pin=intake_pin)
+        require(budget["decision"] == "recovered"
+                and held["budget"]["join_inputs_sha256"] == budget["join_inputs_sha256"] == expected)
+
+
 def _match_failed_assignment(args, qualification, *, intake_pin=None):
     """Match sealed evidence after the operator has verified the original attempt.
 
@@ -933,13 +954,15 @@ def _match_failed_assignment(args, qualification, *, intake_pin=None):
             if previous is not None:
                 expected["resumed_from"] = previous
             require(expected["phase"] == phase and data == _encode(expected))
-            return digest(data)
+            return digest(data), row
 
         resumed = "resume.json" in os.listdir(slot)
-        claim = claim_record("capacity.json", "waiting_for_capacity" if resumed else "claimed")
+        claim, row = claim_record("capacity.json", "waiting_for_capacity" if resumed else "claimed")
+        held = row if resumed else None
         if resumed:
-            claim = claim_record("resume.json", "claimed", claim)
+            claim, row = claim_record("resume.json", "claimed", claim)
         require(claim == args.claim_sha256)
+        _check_failed_reservation(row, held, args.context_sha256, intake_pin)
         # Rehash the same fixed input set as the foreground checkpoint writer.
         # Never trust a caller-supplied list of files or execute retained source.
         names = ["plan", "generation/plan.json", "generation/brief.json",
