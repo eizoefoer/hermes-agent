@@ -818,13 +818,16 @@ def correction_claim_case(command, tmp_path, request):
     admission_root.mkdir(mode=0o700)
     quota = _encode(receipt(account_id="synthetic-plus-account"))
     budget = private_preview._build_budget(quota, _digest(quota), NOW)
+    intake = _digest(b"prepared intake") if getattr(request, "param", None) == "named" else None
     accepted, claim_pin = private_preview._reserve_planned_build(
         admission_root, brief, plan_pin=_digest(plan), budget=budget, now=NOW, admission_left=None,
+        intake_pin=intake,
     )
     assert accepted
     claim = admission_root / brief / "capacity.json"
     options = dict(worker_plan=plan_path, build_claim=claim, build_claim_sha256=claim_pin)
     args = Namespace(**dict(vars(command), action="review", **_generated_options(command)))
+    args.intake_receipt_sha256 = intake
     admission = None if getattr(request, "param", "admitted") == "unclaimed" else (claim, claim_pin, plan)
     first = factory_review.run(args, now=NOW, admission=admission)
     corrected = _run(command)
@@ -1050,6 +1053,7 @@ def test_lesson_rejects_drift_scope_and_unapproved_transitions():
 
 
 @pytest.mark.parametrize("command", ["continuity"], indirect=True)
+@pytest.mark.parametrize("correction_claim_case", ["admitted", "named"], indirect=True)
 def test_invocations_trace_the_original_reservation_without_changing_it(command, correction_claim_case):
     first, _, claim, alternate, _ = correction_claim_case
     root = claim["build_claim"].parent
@@ -1067,6 +1071,10 @@ def test_invocations_trace_the_original_reservation_without_changing_it(command,
     assert report == _run(command, "status", **opts)
     assert report["receipt_sha256"] == first["receipt_sha256"]
     assert report["claim_sha256"] == claim["build_claim_sha256"]
+    if "intake_receipt_sha256" in json.loads(claim["build_claim"].read_bytes()):
+        assert report["intake_receipt_sha256"] == _digest(b"prepared intake")
+    else:
+        assert "intake_receipt_sha256" not in report
     assert report["live_dispatch_authorized"] is False
     assert report["candidate_executed"] is report["tests_executed"] is False
     assert len({v["attempt_sha256"] for v in report["jobs"].values()}) == 2
