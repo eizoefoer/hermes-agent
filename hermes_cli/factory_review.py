@@ -978,7 +978,7 @@ def _match_failed_assignment(args, qualification, *, intake_pin=None):
 def _prepare_intake(args, *, existing=False):
     """Turn independently pinned operator instructions into an inert worker brief."""
     import fcntl
-    from gateway.factory_pilot import is_preview_feedback
+    from hermes_cli.factory_feedback import is_preview_feedback
 
     intake = args.intake.absolute()
     state = args.state_dir.absolute()
@@ -1056,7 +1056,7 @@ def _prepare_intake(args, *, existing=False):
 
 def _follow_up(state, plan, brief, feedback, instructions):
     """Prepare a private brief for review. No chat content becomes an instruction."""
-    from gateway.factory_pilot import is_preview_feedback
+    from hermes_cli.factory_feedback import is_preview_feedback
 
     require(feedback.name == brief + ".json")
     raw = _read(feedback, 1024, private=True)

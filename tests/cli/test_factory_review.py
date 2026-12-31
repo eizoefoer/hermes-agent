@@ -1111,6 +1111,8 @@ def test_prepare_intake_cli_pins_private_inputs_and_stages_idempotently(tmp_path
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
     monkeypatch.setattr(config, "get_container_exec_info", lambda: None)
+    # The offline operator must not initialize the gateway or its optional dependencies.
+    monkeypatch.setitem(sys.modules, "gateway.factory_pilot", None)
 
     def invoke(intake_pin=pin):
         monkeypatch.setattr(sys, "argv", [
