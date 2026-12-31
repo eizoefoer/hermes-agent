@@ -11953,6 +11953,14 @@ def main():
             scope.add_argument("--plan-sha256")
             scope.add_argument("--base")
             scope.add_argument("--context-sha256")
+            qualification = parser.add_argument_group(
+                "Optional reviewed alternate", "Requires complete source binding and all three options. "
+                "Use an independently pinned review of this exact worker prompt and a selected test. "
+                "Binds historical evidence only. No export, current eligibility or retry authorization."
+            )
+            qualification.add_argument("--qualification-root", type=Path)
+            qualification.add_argument("--qualification-review-sha256")
+            qualification.add_argument("--qualification-slot", choices=("left", "right"))
             parser.add_argument("--state-dir", type=Path, required=True)
         else:
             parser.epilog = "For named tasks see hermes factory prepare-intake --help."

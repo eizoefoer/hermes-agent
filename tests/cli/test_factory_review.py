@@ -1229,6 +1229,98 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     assert any(p.read_bytes() == plan_path.read_bytes() for p in staged if p.is_file())
     assert any(p.read_bytes() == preview_path.read_bytes() for p in staged if p.is_file())
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in staged if p.is_file())
+    # Bind historical qualification evidence to the same scoped worker input.
+    from hermes_cli.factory_outcome import _plan_prompt
+
+    qualification = tmp_path / "qualification"
+    qualification.mkdir(mode=0o700)
+    prompt = _plan_prompt(plan["arms"][0])
+    ident = dict(task_id=task, slot="left", target="synthetic", interface="synthetic()",
+                 prompt_sha256=_digest(prompt), primary="primary", primary_provider="primary-provider",
+                 alternate="alternate", provider="alternate-provider", upstream="upstream", route="route")
+    candidate = b"def synthetic():\n    return 2\n"
+    def write_qualification(identity, suite, *, response_suffix="one"):
+        binding = dict(phase="qualification", identity=identity)
+        attempt = dict(binding=binding, requested_model=identity["alternate"], route=identity["route"],
+                       provider_allow_fallbacks=False, tools=[], attempts=1, retry_allowance=0,
+                       prompt_sha256=identity["prompt_sha256"], public_synthetic_only=True)
+        response = dict(binding=binding, requested_model=identity["alternate"], resolved_model=identity["alternate"],
+                        provider=identity["upstream"], route=identity["route"], status=200,
+                        transport_validated=True, failure=None, provider_allow_fallbacks=False, tools=[],
+                        generated_code_executed=False, live_dispatch_authorized=False, state="review_required",
+                        candidate_sha256=_digest(candidate), response_id="synthetic-" + response_suffix,
+                        choices=[dict(finish_reason="stop", message=dict(role="assistant", content=candidate.decode()))],
+                        usage=dict(prompt_tokens=2, completion_tokens=1, total_tokens=3, cost=0, is_byok=False,
+                                   cost_details=dict(upstream_inference_cost=0, upstream_inference_prompt_cost=0,
+                                                     upstream_inference_completions_cost=0)))
+        preflight = dict(route=identity["route"], model={"id": identity["alternate"]},
+                         endpoint_model=identity["alternate"],
+                         key=dict(authentication_state="authenticated", capacity_state="healthy"))
+        contents = {"candidate.txt": candidate, "prompt.txt": prompt, "request.started": b"reserved once\n",
+                    "attempt.json": _encode(attempt), "response.json": _encode(response),
+                    "preflight.json": _encode(preflight)}
+        for name, raw in contents.items():
+            path = qualification / name
+            path.write_bytes(raw)
+            path.chmod(0o600)
+        review = dict(independent=True, passed=True, reviewer="Synthetic reviewer", suite_sha256=suite,
+                      binding=dict(binding, transport_sha256={name: _digest(raw) for name, raw in contents.items()}))
+        path = qualification / "review.json"
+        path.write_bytes(_encode(review))
+        path.chmod(0o600)
+        return _digest(path.read_bytes())
+
+    def qualification_options(pin, slot="left"):
+        return options() + ["--qualification-root", str(qualification), "--qualification-review-sha256", pin,
+                            "--qualification-slot", slot]
+
+    review_pin = write_qualification(ident, files["test_example.py"])
+    before = _snapshot(state)
+    with pytest.raises(SystemExit):
+        invoke(qualification_options(review_pin))
+    assert capsys.readouterr().out == "" and _snapshot(state) == before
+    state = tmp_path / "new-plan"
+    state.mkdir(mode=0o700)
+    base_args[-1] = str(state)
+    qualified = invoke(qualification_options(review_pin))
+    receipt = (state / qualified["qualification_filename"]).read_bytes()
+    assert qualified["qualification_sha256"] == _digest(receipt)
+    assert json.loads(receipt)["qualification_review_sha256"] == review_pin
+    assert json.loads(receipt)["retry_authorized"] is False
+    assert qualified["live_dispatch_authorized"] is False
+    assert source not in json.dumps(qualified) and candidate.decode() not in json.dumps(qualified)
+    assert invoke(qualification_options(review_pin)) == qualified
+    before = _snapshot(state)
+    with pytest.raises(SystemExit):
+        invoke(options())
+    assert capsys.readouterr().out == "" and _snapshot(state) == before
+    original_state = state
+    state = tmp_path / "invalid"
+    state.mkdir(mode=0o700)
+    base_args[-1] = str(state)
+    before = _snapshot(state)
+    for changed, suite, slot in ((dict(ident, primary_provider=ident["provider"]), files["test_example.py"], "left"),
+                                  (dict(ident, task_id="other-task"), files["test_example.py"], "left"),
+                                  (dict(ident, prompt_sha256="f" * 64), files["test_example.py"], "left"),
+                                  (ident, files["test_example.py"], "right"),
+                                  (ident, "e" * 64, "left")):
+        pin = write_qualification(changed, suite)
+        with pytest.raises(SystemExit):
+            invoke(qualification_options(pin, slot))
+        assert capsys.readouterr().out == "" and _snapshot(state) == before
+    review_pin = write_qualification(ident, files["test_example.py"])
+    (qualification / "candidate.txt").write_bytes(candidate + b" ")
+    with pytest.raises(SystemExit):
+        invoke(qualification_options(review_pin))
+    assert capsys.readouterr().out == "" and _snapshot(state) == before
+    state = original_state
+    base_args[-1] = str(state)
+    before = _snapshot(state)
+    alternate_pin = write_qualification(ident, files["test_example.py"], response_suffix="two")
+    with pytest.raises(SystemExit):
+        invoke(qualification_options(alternate_pin))
+    assert capsys.readouterr().out == "" and _snapshot(state) == before
+
     before = _snapshot(state)
     plan["arms"][0]["instruction"] = "A different assignment."
     plan_path.write_bytes((json.dumps(plan, sort_keys=True) + "\n").encode())
