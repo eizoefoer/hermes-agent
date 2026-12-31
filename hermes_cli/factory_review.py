@@ -799,11 +799,12 @@ def _intake_scope(args, data, name):
             and all(_matches(_SHA256, pins[path]) for path in selection["affected"] + tests))
     # Stage the plan last. A partial write can only resume with identical inputs.
     impact_name = name.with_suffix(".impact.json")
-    plan_name = name.with_suffix(".qualified.plan.json" if qualify else ".plan.json")
+    plan_name = name.with_suffix(".plan.json")
     extras, files = {}, [(impact_name, raw)]
     if qualify:
         filename, receipt = _qualification(args, arms[args.qualification_slot], {pins[t] for t in tests}, name)
         extras.update(qualification_filename=filename.name, qualification_sha256=digest(receipt))
+        plan_name = name.with_suffix(f".qualified-{digest(receipt)}.plan.json")
         files.append((filename, receipt))
     files.append((plan_name, plan_raw))
     return (dict(**extras, plan_sha256=digest(plan_raw), preview_sha256=digest(raw), base=args.base,
@@ -866,13 +867,13 @@ def _prepare_intake(args):
             # Plan publication freezes the choice, including no alternate.
             entries = set(os.listdir(fd))
             attachment = name.with_suffix(".qualification.json").name
-            qualified = name.with_suffix(".qualified.plan.json").name
+            qualified = {entry for entry in entries if entry.startswith(name.stem + ".qualified-")}
             if "qualification_sha256" in scope:
                 require(name.with_suffix(".plan.json").name not in entries)
-                if qualified in entries:
-                    require(attachment in entries)
+                if qualified:
+                    require(qualified == {scope["plan_filename"]} and attachment in entries)
             else:
-                require(qualified not in entries and attachment not in entries)
+                require(not qualified and attachment not in entries)
         _stage_once(fd, name, data)
         for filename, content in exports:
             _stage_once(fd, filename, content)

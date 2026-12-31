@@ -1333,6 +1333,19 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
         invoke(qualification_options(alternate_pin))
     assert capsys.readouterr().out == "" and _snapshot(state) == before
 
+    # A separately valid review cannot be substituted under a sealed plan.
+    other = tmp_path / "other-plan"
+    other.mkdir(mode=0o700)
+    base_args[-1] = str(other)
+    second = invoke(qualification_options(alternate_pin))
+    attachment.write_bytes((other / second["qualification_filename"]).read_bytes())
+    base_args[-1] = str(state)
+    before = _snapshot(state)
+    with pytest.raises(SystemExit):
+        invoke(qualification_options(alternate_pin))
+    assert capsys.readouterr().out == "" and _snapshot(state) == before
+    attachment.write_bytes(receipt)
+
     before = _snapshot(state)
     plan["arms"][0]["instruction"] = "A different assignment."
     plan_path.write_bytes((json.dumps(plan, sort_keys=True) + "\n").encode())
