@@ -1180,10 +1180,11 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
                  "--expect-sha256", _digest(intake.read_bytes()), "--instructions", str(instructions),
                  "--instructions-sha256", _digest(instructions.read_bytes()), "--state-dir", str(state)]
 
-    def invoke(extra):
+    def invoke(extra, *, raw=False):
         monkeypatch.setattr(sys, "argv", base_args + extra)
         main()
-        return json.loads(capsys.readouterr().out)
+        output = capsys.readouterr().out
+        return output.encode() if raw else json.loads(output)
 
     brief = invoke([])
     base, context_pin = "a" * 40, "b" * 64
@@ -1520,7 +1521,15 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     private_write(test, b"wrong\n")
     refuse_scope(args)
     private_write(test, b"pass\n")
-    scoped = invoke(args)
+    from unittest.mock import Mock
+    from hermes_cli.factory_outcome import _git_blob_oid
+    from tests.cli.test_factory_budget import receipt as quota_receipt
+
+    prepare = Mock(wraps=factory_review._prepare_intake)
+    monkeypatch.setattr(factory_review, "_prepare_intake", prepare)
+    stdout = invoke(args, raw=True)
+    scoped = json.loads(stdout)
+    namespace, = prepare.call_args.args
     assert scoped["state"] == "review_required" and scoped["live_dispatch_authorized"] is False
     assert set(scoped["scope_files"]) == {consumer.name, test.name}
     for path in (consumer, test):
@@ -1531,3 +1540,60 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
         assert entry == dict(filename=staged.name, sha256=files[path.name])
     before = _snapshot(state)
     assert invoke(args) == scoped and _snapshot(state) == before
+
+    # Stop at admission. Neither offer nor resume may repair missing evidence.
+    receipt_pin = _digest(stdout)
+    offer, resume_build = Mock(return_value=False), Mock(return_value=False)
+    monkeypatch.setattr(private_preview, "serve_planned_build", offer)
+    monkeypatch.setattr(private_preview, "resume_planned_build", resume_build)
+    quota = _encode(quota_receipt())
+    image = _IMAGE.removeprefix("sha256:")
+    sources = {arm["path"]: arm["source"].encode() for arm in plan["arms"]}
+
+    def inspect_local(commit, paths):
+        assert commit == base
+        return _IMAGE, {path: ("100644", _git_blob_oid(sources[path]), sources[path]) for path in paths}
+
+    def factory(command, *options, data):
+        assert command == "check-context" and data == inputs["brief"]
+        return inputs["plan"] if "--worker-plan" in options else preview_path.read_bytes()
+
+    inputs = dict(brief=(state / scoped["filename"]).read_bytes(), plan=plan_path.read_bytes(),
+                  plan_sha256=scoped["plan_sha256"], units=None, expected_tree=None,
+                  context_sha256=context_pin, factory=factory, inspect_local=inspect_local,
+                  local_image_sha256=image, quota=quota, quota_sha256=_digest(quota),
+                  named_intake=(namespace, receipt_pin))
+
+    def check_pair(valid=False):
+        snapshot = _snapshot(tmp_path)
+        for call, positional, extra in (
+            (private_preview.serve_planned_join, (tmp_path / "offer", builds), dict(gateway_pid=os.getpid())),
+            (private_preview.resume_planned_join, (builds,), dict(expect_sha256="c" * 64, previous_quota=quota)),
+        ):
+            if valid:
+                assert call(*positional, **inputs, **extra) is False
+            else:
+                with pytest.raises((ValueError, FileNotFoundError)):
+                    call(*positional, **inputs, **extra)
+            assert _snapshot(tmp_path) == snapshot
+        offer.assert_called_once()
+        resume_build.assert_called_once()
+
+    check_pair(valid=True)
+    binding = offer.call_args.kwargs["_join_hold"][0]
+    assert binding == resume_build.call_args.kwargs["_join_inputs_sha256"]
+    assert binding != factory_review._join_inputs_sha256(None, None, context_pin, image)
+    inputs["named_intake"] = (namespace, "d" * 64)
+    check_pair()
+    inputs["named_intake"] = (namespace, receipt_pin)
+    private_write(test, b"wrong\n")
+    check_pair()
+    private_write(test, b"pass\n")
+    sources["left.py"] = candidate
+    plan["arms"][0].update(source=candidate.decode(), source_sha256=_digest(candidate))
+    inputs.update(plan=_encode(plan), plan_sha256=_digest(_encode(plan)))
+    check_pair()
+    inputs.update(plan=plan_path.read_bytes(), plan_sha256=scoped["plan_sha256"])
+    sources["left.py"] = source.encode()
+    (state / scoped["scope_files"][test.name]["filename"]).unlink()
+    check_pair()

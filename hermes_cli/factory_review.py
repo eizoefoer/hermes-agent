@@ -399,7 +399,7 @@ def _generated_review(args, read, state, pin, result, worker_files):
     # correction does not inherit the workers' claim or acquire a new one.
     original = Namespace(**dict(vars(args), action="status", join_sha256=first["join_sha256"],
                                 generation_plan_sha256=outcome["plan_sha256"]))
-    provenance = _build_lineage(original, read, joined, admission=None)
+    provenance = _build_lineage(original, read, joined, admission=None, previous=first)
     recorded = {"build_lineage": first["build_lineage"]} if "build_lineage" in first else {}
     require(_encode(provenance) == _encode(recorded))
     retained, = worker_files.keys() - {changed}
@@ -407,14 +407,18 @@ def _generated_review(args, read, state, pin, result, worker_files):
                 changed_slot=changed, retained_slot=retained, **provenance)
 
 
-def _join_inputs_sha256(units, expected_tree, context_sha256, local_image_sha256):
-    return digest(_encode(dict(
+def _join_inputs_sha256(units, expected_tree, context_sha256, local_image_sha256, *, intake_pin=None):
+    inputs = dict(
         units=units, expected_tree=expected_tree, context_sha256=context_sha256,
         local_image_sha256=local_image_sha256,
-    )))
+    )
+    if intake_pin is not None:
+        require(_matches(_SHA256, intake_pin) and local_image_sha256 is not None)
+        inputs["intake_receipt_sha256"] = intake_pin
+    return digest(_encode(inputs))
 
 
-def _build_lineage(args, read, outcome, admission):
+def _build_lineage(args, read, outcome, admission, previous=None):
     """Match independently pinned historical inputs, without granting authority.
 
     The join's plan.json describes patch assembly. The claim pins a different
@@ -504,8 +508,14 @@ def _build_lineage(args, read, outcome, admission):
             workers = outcome["generation"]["workers"]
             require(workers["left"]["image"] == workers["right"]["image"])
             image = workers["left"]["image"].removeprefix("sha256:")
+        # A previously recorded intake pin is evidence only if both independently
+        # pinned reservation records bind it. It never supplies a new approval.
+        intake_pin = (getattr(args, "intake_receipt_sha256", None) if admission is not None else
+                      (previous or {}).get("build_lineage", {}).get("intake_receipt_sha256"))
         expected = _join_inputs_sha256(assembly["units"], assembly["expected_tree"],
-                                       assembly["context_sha256"], image)
+                                       assembly["context_sha256"], image, intake_pin=intake_pin)
+        if intake_pin is not None:
+            lineage["intake_receipt_sha256"] = intake_pin
         require(held["budget"].get(key) == claim["budget"].get(key) == expected)
         lineage[key] = expected
     return {"build_lineage": lineage}
@@ -950,7 +960,7 @@ def _match_failed_assignment(args, qualification):
                 failure_kind="source_rejection" if "rejected_slot" in record else "execution_error")
 
 
-def _prepare_intake(args):
+def _prepare_intake(args, *, existing=False):
     """Turn independently pinned operator instructions into an inert worker brief."""
     import fcntl
     from gateway.factory_pilot import is_preview_feedback
@@ -996,6 +1006,8 @@ def _prepare_intake(args):
     scope, exports = _intake_scope(args, data, name)
     pins = (args.checkpoint_sha256, args.claim_sha256, args.qualification_sha256)
     matching = args.failed_builds is not None or any(pin is not None for pin in pins)
+    if existing:
+        require(not matching and scope.get("scope_files"))
     if matching:
         require(args.failed_builds is not None and all(_matches(_SHA256, pin) for pin in pins)
                 and scope.get("qualification_sha256") == args.qualification_sha256)
@@ -1015,9 +1027,9 @@ def _prepare_intake(args):
                     require(qualified == {scope["plan_filename"]} and attachment in entries)
             else:
                 require(not qualified and attachment not in entries)
-        _stage_once(fd, name, data, existing=matching)
+        _stage_once(fd, name, data, existing=matching or existing)
         for filename, content in exports:
-            _stage_once(fd, filename, content, existing=matching)
+            _stage_once(fd, filename, content, existing=matching or existing)
         if matching:
             receipt = _read(Path(scope["qualification_filename"]), parent=fd, private=True)
             require(digest(receipt) == args.qualification_sha256)
@@ -1614,11 +1626,6 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             # before assembly. Bind this write to that exact evidence snapshot.
             require(args.action == "review" and outcome["kind"] == "generated_join")
             require(_encode(outcome["generation"]) == _encode(expected_generation))
-        if generated_pin is not None:
-            require(admission is None)
-            lineage = {}  # Claim inputs belong to the original review below.
-        else:
-            lineage = _build_lineage(args, read, outcome, admission)
         if image_pin is not None:
             require(args.action in {"status", "preview", "follow-up"} and (
                 args.manifest_sha256 is not None or outcome.get("kind") == "generated_join"
@@ -1636,6 +1643,11 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
             require(_encode(old) == raw and (args.expect_sha256 is None or digest(raw) == args.expect_sha256))
         if admission is not None:
             require(old is None)
+        if generated_pin is not None:
+            require(admission is None)
+            lineage = {}  # Claim inputs belong to the original review below.
+        else:
+            lineage = _build_lineage(args, read, outcome, admission, previous=old)
         if old is not None and "build_lineage" in old:
             require("build_lineage" in lineage and old["build_lineage"] == lineage["build_lineage"])
         result = _transition(args, now, outcome, compare, old, paired=paired is not None or source_action is not None)

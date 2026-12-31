@@ -603,7 +603,7 @@ def serve_planned_build(
     directory, state, *, gateway_pid: int, brief: bytes, plan: bytes, plan_sha256: str,
     build, timeout: int = 300, quota: bytes | None = None, quota_sha256: str | None = None,
     recovery: Future[tuple[bytes, str]] | None = None,
-    _join_hold=None, _pro100=None,
+    _join_hold=None, _pro100=None, _check_intake=None,
 ):
     """Offer one foreground admission to the operator-verified local gateway PID.
 
@@ -739,6 +739,8 @@ def serve_planned_build(
             require_current(entry("request.sock"), request_info, 0o600)
             require_current(entry("offer"), marker_info, 0o400)
             withdraw.close()
+            if _check_intake is not None:
+                _check_intake()
             accepted, hold_pin = _commit_planned_build(
                 peer, state, brief, brief_pin, pin, build, quota, quota_sha256,
                 admission_left=admission_left, join_hold=_join_hold, pro100=_pro100,
@@ -799,7 +801,7 @@ def serve_planned_join(
     local_image_sha256: str | None = None, inspect_local=None, lesson_review_sha256: str | None = None,
     timeout: int = 300, quota: bytes | None = None, quota_sha256: str | None = None,
     recovery: Future[tuple[bytes, str]] | None = None,
-    on_hold=None, pro100=None,
+    on_hold=None, pro100=None, named_intake=None,
 ):
     """Offer one approved pair, join once and retain its private review.
 
@@ -815,6 +817,11 @@ def serve_planned_join(
     review digest. This is an operator input, never a gateway argument.
     The optional pro100 binding is only for the verified network-disabled
     local pair. It reads the account at offer and claim. No hosted fallback.
+
+    For a named intake, pass (prepare_intake_args, receipt_sha256) from
+    the trusted operator. Pin the exact prepare-intake stdout including its
+    newline. Keep original inputs and private staged files available. This
+    requires a budgeted local pair and never grants execution authority.
 
     Return False for a duplicate, None for a capacity hold, or the persisted
     review. For a budgeted join, retain the worker plan and capacity
@@ -833,23 +840,26 @@ def serve_planned_join(
     if on_hold is not None and (not callable(on_hold) or (quota is None and pro100 is None) or recovery is not None):
         raise ValueError("expected a budgeted offer and one recovery mode")
 
-    def offer(build, binding):
+    if named_intake is not None and pro100 is None and (quota is None or quota_sha256 is None):
+        raise ValueError("named intake requires a budgeted offer")
+
+    def offer(build, binding, check_intake):
         return serve_planned_build(
             directory, state, gateway_pid=gateway_pid, brief=brief, plan=plan, plan_sha256=plan_sha256,
             build=build, timeout=timeout, quota=quota, quota_sha256=quota_sha256, recovery=recovery,
             _join_hold=(binding, on_hold) if quota is not None or pro100 is not None else None,
-            _pro100=pro100,
+            _pro100=pro100, _check_intake=check_intake,
         )
 
     return _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context_sha256,
-                         factory, local_image_sha256, inspect_local, lesson_review_sha256, offer)
+                         factory, local_image_sha256, inspect_local, lesson_review_sha256, offer, named_intake)
 
 
 def resume_planned_join(
     state, *, brief: bytes, plan: bytes, plan_sha256: str,
     units: tuple[str, str] | None, expected_tree: str | None, context_sha256: str, factory,
     expect_sha256: str, previous_quota: bytes | None = None, quota: bytes | None = None,
-    quota_sha256: str | None = None, pro100=None, queued: bool = False,
+    quota_sha256: str | None = None, pro100=None, queued: bool = False, named_intake=None,
     local_image_sha256: str | None = None, inspect_local=None, lesson_review_sha256: str | None = None,
 ):
     """Resume one pre-dispatch join hold without another gateway request.
@@ -865,7 +875,7 @@ def resume_planned_join(
     if pro100 is not None:
         pro100.validate_route(state, local_image_sha256, units, quota, quota_sha256, previous_quota)
 
-    def resume(build, binding):
+    def resume(build, binding, check_intake):
         return resume_planned_build(
             state, brief=brief, plan=plan, plan_sha256=plan_sha256, build=build,
             expect_sha256=expect_sha256, previous_quota=previous_quota, quota=quota,
@@ -873,11 +883,11 @@ def resume_planned_join(
         )
 
     return _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context_sha256,
-                         factory, local_image_sha256, inspect_local, lesson_review_sha256, resume)
+                         factory, local_image_sha256, inspect_local, lesson_review_sha256, resume, named_intake)
 
 
 def _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context_sha256,
-                  factory, local_image_sha256, inspect_local, lesson_review_sha256, admit):
+                  factory, local_image_sha256, inspect_local, lesson_review_sha256, admit, named_intake):
     from types import SimpleNamespace
     from hermes_cli import factory_review
     from hermes_cli.factory_comparison import digest, document, require
@@ -925,7 +935,23 @@ def _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context
                "--context-sha256", context_sha256, "--brief-sha256", brief_pin)
     pinned = (*context, "--preview-sha256", first["preview_sha256"])
 
+    intake_pin = None
+    if named_intake is not None:
+        require(generate and lesson_review_sha256 is None)
+        prepared, intake_pin = named_intake
+        require(_matches(_SHA256, intake_pin))
+
+    def check_intake():
+        import json
+
+        receipt = factory_review._prepare_intake(prepared, existing=True)
+        encoded = (json.dumps(receipt, sort_keys=True, allow_nan=False) + "\n").encode()
+        require(digest(encoded) == intake_pin and receipt["sha256"] == brief_pin
+                and receipt["plan_sha256"] == plan_sha256 and receipt["context_sha256"] == context_sha256)
+
     def check_inputs():
+        if named_intake is not None:
+            check_intake()
         raw = factory("check-context", *context, data=brief)
         require(digest(raw) == first["preview_sha256"])
         impact = document(raw)
@@ -993,6 +1019,7 @@ def _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context
         # Use the publication pin from admission, never a hash derived
         # from the slot after workers have had access to it.
         admission = (slot / claim[0], claim[1], plan) if claim is not None else None
+        args.intake_receipt_sha256 = intake_pin
         verdict = factory_review.run(args, now=_budget_now(), expected_generation=generation,
                                      admission=admission)
         if generate:
@@ -1001,8 +1028,10 @@ def _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context
     # The capacity record already binds the brief and the complete plan.
     # Bind the remaining execution inputs so recovery cannot switch modes,
     # substitute another unit or redirect the build to a different tree.
-    binding = factory_review._join_inputs_sha256(units, expected_tree, context_sha256, local_image_sha256)
-    accepted = admit(join, binding)
+    binding = factory_review._join_inputs_sha256(
+        units, expected_tree, context_sha256, local_image_sha256, intake_pin=intake_pin,
+    )
+    accepted = admit(join, binding, check_intake if named_intake is not None else None)
     if accepted:
         require(verdict is not None)
         return verdict
