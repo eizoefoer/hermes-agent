@@ -1,5 +1,7 @@
 """Owner-only admission and bounded brief. No execution or registration."""
 
+from hermes_cli.factory_feedback import is_preview_feedback as is_preview_feedback
+
 
 PREVIEW_READ_REQUESTS = ("/factory_preview", "/factory_preview result", "/factory_preview result.")
 
@@ -11,18 +13,6 @@ def is_review_preference(text) -> bool:
     return isinstance(text, str) and re.fullmatch(
         r"/factory_preview (lesson|(?:prioritize|rollback) [0-9a-f]{32})", text
     ) is not None
-
-
-def is_preview_feedback(text) -> bool:
-    """A short change request for human review only, never a build command."""
-    import re
-
-    return isinstance(text, str) and (
-        text == "/factory_preview feedback" or (
-            re.fullmatch(r"/factory_preview feedback [A-Za-z][A-Za-z0-9 ,.'!?()-]{0,239}", text) is not None
-            and not text.endswith(" ")
-        )
-    )
 
 
 def direct_owner_message(raw, owner_id: int) -> bool:
