@@ -859,8 +859,23 @@ def _match_failed_assignment(args, qualification):
             require(data and digest(data) == pin)
 
         check("resume.json" if "resume.json" in os.listdir(slot) else "capacity.json", args.claim_sha256)
-        check("generated/plan", args.plan_sha256)
-        check("generated/generation/generation-batch.json", record["batch_sha256"])
+        # Rehash the same fixed input set as the foreground checkpoint writer.
+        # Never trust a caller-supplied list of files or execute retained source.
+        names = ["plan", "generation/plan.json", "generation/brief.json",
+                 "generation/generation.started", "generation/generation-batch.json"]
+        names.extend(f"generation/{side}/{leaf}" for side in (failed, sibling)
+                     for leaf in ("generation.stdout", "result.json", "prompt.txt",
+                                  "generation.inspect.json", "generation.after.json"))
+        inputs = {key: digest(_read(Path("generated") / key, parent=slot, private=True)) for key in names}
+        require(digest(_encode(inputs)) == record["attempt_sha256"]
+                and inputs["plan"] == inputs["generation/plan.json"] == args.plan_sha256
+                and inputs["generation/brief.json"] == brief
+                and inputs["generation/generation.started"] == digest(b"reserved once\n")
+                and inputs["generation/generation-batch.json"] == record["batch_sha256"]
+                and inputs[f"generation/{sibling}/generation.stdout"] == record["output_sha256"]
+                and inputs[f"generation/{failed}/prompt.txt"] == qualification["prompt_sha256"])
+        if "rejected_slot" in record:
+            require(inputs[f"generation/{failed}/generation.stdout"] == record["rejected_output_sha256"])
         check("retained-worker.py.txt", record["file_sha256"])
         binding = dict(state="review_required", live_dispatch_authorized=False, retry_authorized=False,
                        task_id=qualification["task_id"], failed_slot=failed, retained_slot=sibling,

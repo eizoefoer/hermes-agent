@@ -1368,11 +1368,23 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     private_write(generation / "generation-batch.json", batch)
     claim_pin, batch_pin = _digest(claim), _digest(batch)
     plan_pin = _digest(plan_path.read_bytes())
-    attempt_pin = "c" * 64
+    private_write(generation / "plan.json", plan_path.read_bytes())
+    private_write(generation / "brief.json", (state / brief["filename"]).read_bytes())
+    private_write(generation / "generation.started", b"reserved once\n")
+    for arm in plan["arms"]:
+        worker = generation / arm["slot"]
+        worker.mkdir(mode=0o700)
+        private_write(worker / "prompt.txt", _plan_prompt(arm))
+        private_write(worker / "generation.stdout", retained if arm["slot"] == "right" else b"invalid")
+        for leaf in ("result.json", "generation.inspect.json", "generation.after.json"):
+            private_write(worker / leaf, b"{}\n")
+    inputs = {str(f.relative_to(slot / "generated")): _digest(f.read_bytes())
+              for f in (slot / "generated").rglob("*") if f.is_file()}
+    attempt_pin = _digest(factory_review._encode(inputs))
     record = dict(main="1" * 40, claim_sha256=claim_pin,
                   state="review_required", live_dispatch_authorized=False, retry_authorized=False,
                   retained_slot="right", failed_slot="left", brief_sha256=brief["sha256"],
-                  plan_sha256=plan_pin, batch_sha256=batch_pin, output_sha256="d" * 64,
+                  plan_sha256=plan_pin, batch_sha256=batch_pin, output_sha256=_digest(retained),
                   file_sha256=_digest(retained), attempt_sha256=attempt_pin)
     checkpoint = builds / (brief["sha256"] + ".retained.json")
     private_write(checkpoint, (json.dumps(record, sort_keys=True) + "\n").encode())
@@ -1402,11 +1414,13 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     assert recovery["checkpoint_sha256"] == checkpoint_pin
     assert recovery["retry_authorized"] is recovery["live_dispatch_authorized"] is False
     before = _snapshot(state)
-    assert invoke(recovery_options) == recovered and _snapshot(state) == before
     evidence_before = _snapshot(builds)
+    assert invoke(recovery_options) == recovered and _snapshot(state) == before
+    assert _snapshot(builds) == evidence_before
     for path in (checkpoint, slot / "capacity.json", slot / "retained-worker.py.txt",
                  failed_input / "worker-input.json", failed_input / "binding.json",
-                 slot / "generated" / "plan", generation / "generation-batch.json"):
+                 slot / "generated" / "plan", generation / "generation-batch.json",
+                 generation / "left" / "generation.after.json", generation / "right" / "generation.stdout"):
         raw = path.read_bytes()
         path.write_bytes(raw + b" ")
         altered = _snapshot(builds)
@@ -1414,7 +1428,25 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
             invoke(recovery_options)
         assert capsys.readouterr().out == "" and _snapshot(state) == before and _snapshot(builds) == altered
         path.write_bytes(raw)
-    assert _snapshot(builds) == evidence_before
+        assert path.read_bytes() == raw
+
+    # The same verifier accepts a separately pinned, resumed source rejection.
+    record["rejected_slot"] = record.pop("failed_slot")
+    record.update(rejection="invalid_python", rejected_output_sha256=_digest(b"invalid"))
+    resume = b"synthetic resumed claim\n"
+    private_write(slot / "resume.json", resume)
+    record["claim_sha256"] = _digest(resume)
+    private_write(checkpoint, (json.dumps(record, sort_keys=True) + "\n").encode())
+    binding.update(claim_sha256=_digest(resume), checkpoint_sha256=_digest(checkpoint.read_bytes()))
+    private_write(failed_input / "binding.json", factory_review._encode(binding))
+    with pytest.raises(SystemExit):
+        invoke(recovery_options)
+    assert capsys.readouterr().out == ""
+    recovery_options[recovery_options.index(claim_pin)] = binding["claim_sha256"]
+    recovery_options[recovery_options.index(checkpoint_pin)] = binding["checkpoint_sha256"]
+    evidence_before = _snapshot(builds)
+    assert invoke(recovery_options)["recovery"]["failure_kind"] == "source_rejection"
+    assert _snapshot(builds) == evidence_before and _snapshot(state) == before
 
     before = _snapshot(state)
     plan["arms"][0]["instruction"] = "A different assignment."
