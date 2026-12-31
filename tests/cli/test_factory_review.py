@@ -1359,7 +1359,15 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     def private_write(path, raw):
         path.write_bytes(raw)
         path.chmod(0o600)
-    claim = b"synthetic capacity receipt\n"
+    def reservation(decision, **extra):
+        stamp = slot.stat()
+        return factory_review._encode(dict(
+            reservation=[stamp.st_dev, stamp.st_ino], brief_sha256=brief["sha256"],
+            plan_sha256=_digest(plan_path.read_bytes()), budget=dict(decision=decision),
+            assessed_at=NOW.isoformat(), phase="waiting_for_capacity" if decision == "hold" else "claimed",
+            state="review_required", live_dispatch_authorized=False, **extra))
+
+    claim = reservation("ready")
     batch = b"synthetic generation batch\n"
     retained = b"def retained():\n    return 3\n"
     private_write(slot / "capacity.json", claim)
@@ -1433,7 +1441,9 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     # The same verifier accepts a separately pinned, resumed source rejection.
     record["rejected_slot"] = record.pop("failed_slot")
     record.update(rejection="invalid_python", rejected_output_sha256=_digest(b"invalid"))
-    resume = b"synthetic resumed claim\n"
+    hold = reservation("hold")
+    private_write(slot / "capacity.json", hold)
+    resume = reservation("ready", resumed_from=_digest(hold))
     private_write(slot / "resume.json", resume)
     record["claim_sha256"] = _digest(resume)
     private_write(checkpoint, (json.dumps(record, sort_keys=True) + "\n").encode())
@@ -1447,6 +1457,10 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     evidence_before = _snapshot(builds)
     assert invoke(recovery_options)["recovery"]["failure_kind"] == "source_rejection"
     assert _snapshot(builds) == evidence_before and _snapshot(state) == before
+    private_write(slot / "capacity.json", claim)
+    with pytest.raises(SystemExit):
+        invoke(recovery_options)
+    assert capsys.readouterr().out == "" and _snapshot(state) == before
 
     before = _snapshot(state)
     plan["arms"][0]["instruction"] = "A different assignment."

@@ -858,7 +858,23 @@ def _match_failed_assignment(args, qualification):
             data = _read(Path(filename), parent=slot, private=True)
             require(data and digest(data) == pin)
 
-        check("resume.json" if "resume.json" in os.listdir(slot) else "capacity.json", args.claim_sha256)
+        from hermes_cli.private_preview import _capacity_record
+
+        def claim_record(name, phase, previous=None):
+            data = _read(Path(name), 65536, parent=slot, private=True)
+            row = document(data)
+            expected = _capacity_record(slot, brief, args.plan_sha256, row["budget"],
+                                        datetime.fromisoformat(row["assessed_at"]))
+            if previous is not None:
+                expected["resumed_from"] = previous
+            require(expected["phase"] == phase and data == _encode(expected))
+            return digest(data)
+
+        resumed = "resume.json" in os.listdir(slot)
+        claim = claim_record("capacity.json", "waiting_for_capacity" if resumed else "claimed")
+        if resumed:
+            claim = claim_record("resume.json", "claimed", claim)
+        require(claim == args.claim_sha256)
         # Rehash the same fixed input set as the foreground checkpoint writer.
         # Never trust a caller-supplied list of files or execute retained source.
         names = ["plan", "generation/plan.json", "generation/brief.json",
