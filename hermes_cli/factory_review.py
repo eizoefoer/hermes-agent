@@ -814,6 +814,102 @@ def _intake_scope(args, data, name):
             tuple(files))
 
 
+def _match_failed_assignment(args, qualification):
+    """Match sealed evidence after the operator has verified the original attempt.
+
+    The caller must retain the qualification pin before generation and obtain the
+    checkpoint pin independently. Matching is not proof of chronology or authority.
+    """
+    import fcntl
+
+    from hermes_cli.factory_outcome import _GIT_ID
+
+    root = args.failed_builds.absolute()
+    brief = qualification["brief_sha256"]
+    failed = qualification["slot"]
+    sibling = "right" if failed == "left" else "left"
+    marker = Path(brief + ".retained.json")
+    with _directory(root) as builds, _directory(Path(brief), parent=builds) as slot:
+        fcntl.flock(slot, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        require(brief + ".result.json" not in os.listdir(builds) and "review" not in os.listdir(slot))
+        with _directory(Path("generated"), parent=slot) as generated:
+            require("join" not in os.listdir(generated))
+        raw = _read(marker, 4096, parent=builds, private=True)
+        require(digest(raw) == args.checkpoint_sha256)
+        record = document(raw)
+        require(raw == (json.dumps(record, sort_keys=True, allow_nan=False) + "\n").encode()
+                and record["state"] == "review_required" and record["retry_authorized"] is False
+                and record["live_dispatch_authorized"] is False and record["claim_sha256"] == args.claim_sha256
+                and record["plan_sha256"] == qualification["plan_sha256"] and record["brief_sha256"] == brief
+                and _matches(_GIT_ID, record["main"]) and _matches(_SHA256, record["output_sha256"])
+                and record["retained_slot"] == sibling and _matches(_SHA256, record["attempt_sha256"])
+                and ("failed_slot" in record) != ("rejected_slot" in record)
+                and record.get("failed_slot", record.get("rejected_slot")) == failed)
+        fields = {"main", "claim_sha256", "state", "live_dispatch_authorized", "retry_authorized",
+                  "retained_slot", "brief_sha256", "plan_sha256", "batch_sha256", "output_sha256",
+                  "file_sha256", "attempt_sha256"}
+        if "rejected_slot" in record:
+            require(record.keys() == fields | {"rejected_slot", "rejected_output_sha256", "rejection"}
+                    and _matches(_SHA256, record["rejected_output_sha256"]) and record["rejection"])
+        else:
+            require(record.keys() == fields | {"failed_slot"})
+
+        def check(filename, pin):
+            data = _read(Path(filename), parent=slot, private=True)
+            require(data and digest(data) == pin)
+
+        from hermes_cli.private_preview import _capacity_record
+
+        def claim_record(name, phase, previous=None):
+            data = _read(Path(name), 65536, parent=slot, private=True)
+            row = document(data)
+            expected = _capacity_record(slot, brief, args.plan_sha256, row["budget"],
+                                        datetime.fromisoformat(row["assessed_at"]))
+            if previous is not None:
+                expected["resumed_from"] = previous
+            require(expected["phase"] == phase and data == _encode(expected))
+            return digest(data)
+
+        resumed = "resume.json" in os.listdir(slot)
+        claim = claim_record("capacity.json", "waiting_for_capacity" if resumed else "claimed")
+        if resumed:
+            claim = claim_record("resume.json", "claimed", claim)
+        require(claim == args.claim_sha256)
+        # Rehash the same fixed input set as the foreground checkpoint writer.
+        # Never trust a caller-supplied list of files or execute retained source.
+        names = ["plan", "generation/plan.json", "generation/brief.json",
+                 "generation/generation.started", "generation/generation-batch.json"]
+        names.extend(f"generation/{side}/{leaf}" for side in (failed, sibling)
+                     for leaf in ("generation.stdout", "result.json", "prompt.txt",
+                                  "generation.inspect.json", "generation.after.json"))
+        inputs = {key: digest(_read(Path("generated") / key, parent=slot, private=True)) for key in names}
+        require(digest(_encode(inputs)) == record["attempt_sha256"]
+                and inputs["plan"] == inputs["generation/plan.json"] == args.plan_sha256
+                and inputs["generation/brief.json"] == brief
+                and inputs["generation/generation.started"] == digest(b"reserved once\n")
+                and inputs["generation/generation-batch.json"] == record["batch_sha256"]
+                and inputs[f"generation/{sibling}/generation.stdout"] == record["output_sha256"]
+                and inputs[f"generation/{failed}/prompt.txt"] == qualification["prompt_sha256"])
+        if "rejected_slot" in record:
+            require(inputs[f"generation/{failed}/generation.stdout"] == record["rejected_output_sha256"])
+        check("retained-worker.py.txt", record["file_sha256"])
+        binding = dict(state="review_required", live_dispatch_authorized=False, retry_authorized=False,
+                       task_id=qualification["task_id"], failed_slot=failed, retained_slot=sibling,
+                       retained_file_sha256=record["file_sha256"], checkpoint_sha256=args.checkpoint_sha256,
+                       claim_sha256=args.claim_sha256, attempt_sha256=record["attempt_sha256"],
+                       plan_sha256=args.plan_sha256, brief_sha256=brief, batch_sha256=record["batch_sha256"],
+                       worker_input_sha256=qualification["worker_input_sha256"])
+        with _directory(Path("failed-worker-input"), parent=slot) as packet:
+            require(set(os.listdir(packet)) == {"binding.json", "worker-input.json"}
+                    and _read(Path("binding.json"), 4096, parent=packet, private=True) == _encode(binding)
+                    and digest(_read(Path("worker-input.json"), parent=packet, private=True))
+                    == qualification["worker_input_sha256"])
+        require(_read(marker, 4096, parent=builds, private=True) == raw
+                and os.path.samestat(os.fstat(slot), os.stat(brief, dir_fd=builds, follow_symlinks=False)))
+    return dict(binding, qualification_sha256=args.qualification_sha256,
+                failure_kind="source_rejection" if "rejected_slot" in record else "execution_error")
+
+
 def _prepare_intake(args):
     """Turn independently pinned operator instructions into an inert worker brief."""
     import fcntl
@@ -858,6 +954,11 @@ def _prepare_intake(args):
     data = _encode(dict(task_id=task, arms=arms, output_format="function-v1"))
     name = Path("intake-" + digest(raw) + ".json")
     scope, exports = _intake_scope(args, data, name)
+    pins = (args.checkpoint_sha256, args.claim_sha256, args.qualification_sha256)
+    matching = args.failed_builds is not None or any(pin is not None for pin in pins)
+    if matching:
+        require(args.failed_builds is not None and all(_matches(_SHA256, pin) for pin in pins)
+                and scope.get("qualification_sha256") == args.qualification_sha256)
     with _directory(state) as fd:
         info = os.fstat(fd)
         require(info.st_uid == getattr(os, "geteuid")() and stat.S_IMODE(info.st_mode) == 0o700)
@@ -874,9 +975,13 @@ def _prepare_intake(args):
                     require(qualified == {scope["plan_filename"]} and attachment in entries)
             else:
                 require(not qualified and attachment not in entries)
-        _stage_once(fd, name, data)
+        _stage_once(fd, name, data, existing=matching)
         for filename, content in exports:
-            _stage_once(fd, filename, content)
+            _stage_once(fd, filename, content, existing=matching)
+        if matching:
+            receipt = _read(Path(scope["qualification_filename"]), parent=fd, private=True)
+            require(digest(receipt) == args.qualification_sha256)
+            scope["recovery"] = _match_failed_assignment(args, document(receipt))
     return dict(**scope, task_id=task, filename=name.name, sha256=digest(data), intake_sha256=digest(raw),
                 instructions_sha256=digest(spec_raw), state="review_required", live_dispatch_authorized=False)
 

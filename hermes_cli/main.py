@@ -11963,6 +11963,15 @@ def main():
             qualification.add_argument("--qualification-slot", choices=("left", "right"))
             qualification.add_argument("--primary-provider", help="Independently reviewed primary provider ID.")
             qualification.add_argument("--primary-model", help="Independently reviewed primary model ID.")
+            recovery = parser.add_argument_group(
+                "Read-only failed assignment match", "Supply all four options with the original qualified "
+                "intake. Use the qualification pin saved before execution and the independently verified "
+                "operator checkpoint and claim pins. Never creates a missing plan or authorizes a retry."
+            )
+            recovery.add_argument("--failed-builds", type=Path)
+            recovery.add_argument("--checkpoint-sha256")
+            recovery.add_argument("--claim-sha256")
+            recovery.add_argument("--qualification-sha256")
             parser.add_argument("--state-dir", type=Path, required=True)
         else:
             parser.epilog = "For named tasks see hermes factory prepare-intake --help."
