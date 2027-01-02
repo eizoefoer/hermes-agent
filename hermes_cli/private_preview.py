@@ -1048,3 +1048,103 @@ def _planned_join(state, brief, plan, plan_sha256, units, expected_tree, context
         require(verdict is not None)
         return verdict
     return accepted
+
+
+def replace_named_worker(args, *, intake_sha256, admit, execute):
+    """One trusted operator call on a retained execution error. No user-supplied adapter.
+
+    The operator owns the canonical builds root and verifies the failed job,
+    sibling inspections, live account, reserve, owner scope and route in admit.
+    It must hold its normal foreground lock throughout. Only a qualified public
+    prompt and opaque request pin may reach the one-shot transport. The output
+    is an inert review handoff, never a successful execution or join receipt.
+    """
+    import fcntl
+    from hermes_cli import factory_review as review
+    from hermes_cli.factory_comparison import digest, document, require, _worker_edit
+    from hermes_cli.factory_outcome import _arms, _plan_prompt
+    from hermes_cli.factory_pro100 import _POLICY
+
+    require(callable(admit) and callable(execute) and args.failed_builds is not None)
+    receipt = review._prepare_intake(args)
+    match = receipt.pop("recovery")
+    require(review._intake_pin(receipt) == intake_sha256 and match["failure_kind"] == "execution_error")
+    root = args.failed_builds.absolute()
+    brief = match["brief_sha256"]
+    failed, sibling = match["failed_slot"], match["retained_slot"]
+    started = Path("named-replacement.started")
+    finished = Path("named-replacement.json")
+
+    with review._directory(root) as parent, review._directory(Path(brief), parent=parent) as slot:
+        # Exclusive publication is the durable guard. The nonblocking lock also
+        # excludes competing recoveries during the final checks and execution.
+        fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def read(name):
+            return review._read(Path(name), parent=slot, private=True)
+
+        def unchanged():
+            current = review._prepare_intake(args)
+            require(current == dict(receipt, recovery=match)
+                    and os.path.samestat(os.fstat(parent), root.lstat())
+                    and os.path.samestat(os.fstat(slot), (root / brief).lstat()))
+            return True
+
+        require(not {started.name, finished.name}.intersection(os.listdir(slot)))
+        claim = read("resume.json" if "resume.json" in os.listdir(slot) else "capacity.json")
+        budget = document(claim)["budget"]
+        require(digest(claim) == match["claim_sha256"] and budget.get("policy") == _POLICY)
+        plan = read("generated/plan")
+        require(digest(plan) == match["plan_sha256"])
+        arms = _arms(document(plan))
+        output = read(f"generated/generation/{sibling}/generation.stdout")
+        retained = read("retained-worker.py.txt")
+        require(retained == _worker_edit(arms[sibling], output)
+                and digest(retained) == match["retained_file_sha256"])
+        prompt = _plan_prompt(arms[failed])
+        qualification = args.qualification_root.absolute()
+        raw = review._read(qualification / "review.json", 65536, private=True)
+        require(digest(raw) == args.qualification_review_sha256)
+        binding = document(raw)["binding"]
+        identity = binding["identity"]
+        previous = review._read(qualification / "response.json", private=True)
+        require(digest(previous) == binding["transport_sha256"]["response.json"]
+                and digest(prompt) == identity["prompt_sha256"]
+                and identity["slot"] == failed and identity["task_id"] == match["task_id"])
+        request = dict(match, identity=identity, intake_sha256=intake_sha256,
+                       prompt_sha256=digest(prompt), account_sha256=budget["account_sha256"],
+                       max_attempts=1, paid_fallback=False)
+        encoded = review._encode(request)
+        pin = digest(encoded)
+        unchanged()
+        require(admit(document(encoded)) == pin)
+        require(review._save(slot, started, None, encoded, can_create=unchanged, exact_mode=True))
+        # Any interruption or ambiguous transport outcome spends the successor.
+        require(read(started) == encoded)
+        data = execute(prompt, pin)
+        require(type(data) is bytes and 0 < len(data) <= 65536)
+        response = document(data)
+        expected = dict(phase="replacement", identity=identity, request_sha256=pin)
+        require(review._encode(response["binding"]) == review._encode(expected)
+                and response["requested_model"] == identity["alternate"]
+                and response["route"] == identity["route"] and response["tools"] == []
+                and response["provider_allow_fallbacks"] is False
+                and response["response_id"] != document(previous)["response_id"])
+        choice, = response["choices"]
+        candidate = choice["message"]["content"].encode()
+        require(0 < len(candidate) <= 16384)
+        review._check_alternate_response(response, identity, candidate)
+        edit = _worker_edit(arms[failed], candidate)
+        files = {arms[failed]["path"]: edit, arms[sibling]["path"]: retained}
+        require(len(files) == 2)
+        result = dict(match, intake_sha256=intake_sha256, request_sha256=pin,
+                      provider=identity["provider"], model=identity["alternate"],
+                      upstream=identity["upstream"], route=identity["route"],
+                      response_sha256=digest(data), candidate_sha256=digest(candidate),
+                      files={path: digest(content) for path, content in files.items()})
+        package = review._encode(dict(result=result, sources={p: b.decode() for p, b in files.items()},
+                                      response=data.decode()))
+        require(read(started) == encoded and read("retained-worker.py.txt") == retained)
+        require(review._save(slot, finished, None, package, can_create=unchanged, exact_mode=True))
+        require(read(finished) == package)
+        return result
