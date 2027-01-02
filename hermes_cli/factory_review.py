@@ -695,6 +695,30 @@ def _first_pass_preview(state, evidence, bundle, outcome, read, page_pin, *, exi
         return _save_capture(state, checked, page_pin, "browser2", existing=existing)
 
 
+def _check_alternate_response(response, identity, candidate):
+    """Check observed transport evidence. This does not authorize a request."""
+    model = identity["alternate"]
+    usage = response["usage"]
+    costs = usage["cost_details"]
+    require({"upstream_inference_cost", "upstream_inference_prompt_cost",
+             "upstream_inference_completions_cost"} <= costs.keys()
+            and all(type(v) in (int, float) and v == 0 for v in (usage["cost"], *costs.values()))
+            and usage["is_byok"] is False
+            and all(type(usage[k]) is int and usage[k] >= 0 for k in ("prompt_tokens", "completion_tokens", "total_tokens"))
+            and usage["prompt_tokens"] + usage["completion_tokens"] == usage["total_tokens"])
+    choice, = response["choices"]
+    message = choice["message"]
+    require(response["status"] == 200 and response["transport_validated"] is True
+            and response["resolved_model"] == model and response["provider"] == identity["upstream"]
+            and response["failure"] is None and response["generated_code_executed"] is False
+            and response["state"] == "review_required" and response["live_dispatch_authorized"] is False
+            and isinstance(response["response_id"], str) and response["response_id"].strip()
+            and choice["finish_reason"] == "stop" and message["role"] == "assistant"
+            and not any(message.get(k) for k in ("tool_calls", "function_call", "refusal"))
+            and message["content"].strip() and message["content"].encode() == candidate
+            and response["candidate_sha256"] == digest(candidate))
+
+
 def _qualification(args, arm, suite_pins, name):
     """Bind a trusted prior review to one exact prompt. No transport or retry authority."""
     from hermes_cli.factory_outcome import _plan_prompt
@@ -742,25 +766,7 @@ def _qualification(args, arm, suite_pins, name):
     require(attempt["public_synthetic_only"] is True and attempt["prompt_sha256"] == digest(prompt)
             and type(attempt["attempts"]) is int and attempt["attempts"] == 1
             and type(attempt["retry_allowance"]) is int and attempt["retry_allowance"] == 0)
-    usage = response["usage"]
-    costs = usage["cost_details"]
-    require({"upstream_inference_cost", "upstream_inference_prompt_cost",
-             "upstream_inference_completions_cost"} <= costs.keys()
-            and all(type(v) in (int, float) and v == 0 for v in (usage["cost"], *costs.values()))
-            and usage["is_byok"] is False
-            and all(type(usage[k]) is int and usage[k] >= 0 for k in ("prompt_tokens", "completion_tokens", "total_tokens"))
-            and usage["prompt_tokens"] + usage["completion_tokens"] == usage["total_tokens"])
-    choice, = response["choices"]
-    message = choice["message"]
-    require(response["status"] == 200 and response["transport_validated"] is True
-            and response["resolved_model"] == model and response["provider"] == identity["upstream"]
-            and response["failure"] is None and response["generated_code_executed"] is False
-            and response["state"] == "review_required" and response["live_dispatch_authorized"] is False
-            and isinstance(response["response_id"], str) and response["response_id"].strip()
-            and choice["finish_reason"] == "stop" and message["role"] == "assistant"
-            and not any(message.get(k) for k in ("tool_calls", "function_call", "refusal"))
-            and message["content"].strip() and message["content"].encode() == evidence["candidate.txt"]
-            and response["candidate_sha256"] == pins["candidate.txt"])
+    _check_alternate_response(response, identity, evidence["candidate.txt"])
     packet = (json.dumps(arm, sort_keys=True) + "\n").encode()
     receipt = _encode(dict(task_id=arm["task_id"], slot=arm["slot"], brief_sha256=arm["brief_sha256"],
                            plan_sha256=args.plan_sha256, worker_input_sha256=digest(packet),

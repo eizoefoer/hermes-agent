@@ -1164,6 +1164,8 @@ def test_prepare_intake_cli_pins_private_inputs_and_stages_idempotently(tmp_path
 
 def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     import hashlib
+    from shutil import copytree
+    from unittest.mock import Mock
 
     from hermes_cli import config
     from hermes_cli.main import main
@@ -1452,6 +1454,125 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
         path.write_bytes(raw)
         assert path.read_bytes() == raw
 
+    # Exercise the successor against equivalent evidence with a named Pro100 claim.
+    from hermes_cli.factory_pro100 import _decision
+
+    evidence_before = _snapshot(builds)
+    successor_builds = tmp_path / "successor-builds"
+    copytree(builds, successor_builds)
+    successor_slot = successor_builds / slot.name
+    successor_checkpoint = successor_builds / checkpoint.name
+    successor_retained = successor_slot / "retained-worker.py.txt"
+    intake_pin = factory_review._intake_pin(qualified)
+    account_pin = "c" * 64
+    window = dict(window_minutes=10080, used_percent=10,
+                  resets_at=int((NOW + timedelta(days=7)).timestamp()))
+    with factory_review._directory(successor_slot) as slot_fd:
+        successor_claim = factory_review._encode(private_preview._capacity_record(
+            slot_fd, brief["sha256"], plan_pin,
+            _decision(account_pin, _IMAGE.removeprefix("sha256:"), window, NOW), NOW,
+            intake_pin=intake_pin,
+        ))
+    private_write(successor_slot / "capacity.json", successor_claim)
+    retained_source = source.encode() + b"\n\n" + retained
+    private_write(successor_retained, retained_source)
+    successor_record = dict(record, claim_sha256=_digest(successor_claim), file_sha256=_digest(retained_source))
+    private_write(successor_checkpoint, (json.dumps(successor_record, sort_keys=True) + "\n").encode())
+    successor_binding = dict(binding, claim_sha256=successor_record["claim_sha256"],
+                             checkpoint_sha256=_digest(successor_checkpoint.read_bytes()),
+                             retained_file_sha256=successor_record["file_sha256"])
+    private_write(successor_slot / "failed-worker-input" / "binding.json", factory_review._encode(successor_binding))
+    successor_options = qualification_options(review_pin) + [
+        "--failed-builds", str(successor_builds), "--checkpoint-sha256", successor_binding["checkpoint_sha256"],
+        "--claim-sha256", successor_binding["claim_sha256"], "--qualification-sha256", qualified["qualification_sha256"],
+    ]
+    with monkeypatch.context() as patch:
+        prepare = Mock(wraps=factory_review._prepare_intake)
+        patch.setattr(factory_review, "_prepare_intake", prepare)
+        successor_match = invoke(successor_options)["recovery"]
+        successor_args, = prepare.call_args.args
+
+    replacement = b"def synthetic():\n    return 4\n"
+    requests = []
+    marker = successor_slot / "named-replacement.started"
+    saved = successor_slot / "named-replacement.json"
+
+    def admit(request):
+        for key in ("failed_slot", "retained_slot", "qualification_sha256", "attempt_sha256",
+                    "checkpoint_sha256", "retained_file_sha256"):
+            assert request[key] == successor_match[key]
+        assert request["intake_sha256"] == intake_pin and request["account_sha256"] == account_pin
+        assert request["identity"] == ident and request["prompt_sha256"] == _digest(prompt)
+        assert not marker.exists()
+        request_pin = factory_review.digest(factory_review._encode(request))
+        requests.append(request_pin)
+        return request_pin, lambda: True
+
+    def respond(prompt_bytes, request_pin):
+        assert prompt_bytes == prompt and request_pin == requests[-1]
+        assert marker.is_file() and not saved.exists()
+        response = json.loads((qualification / "response.json").read_bytes())
+        response.update(
+            binding=dict(phase="replacement", identity=ident, request_sha256=request_pin),
+            response_id="synthetic-replacement",
+            candidate_sha256=_digest(replacement),
+            choices=[dict(finish_reason="stop", message=dict(role="assistant", content=replacement.decode()))],
+        )
+        return _encode(response)
+
+    execute = Mock(side_effect=respond)
+
+    def replace(admission):
+        return private_preview.replace_named_worker(successor_args, intake_sha256=intake_pin,
+                                                   admit=admission, execute=execute)
+
+    denying = Mock(return_value=("0" * 64, lambda: True))
+    private_write(successor_retained, retained_source + b" ")
+    altered = _snapshot(successor_builds)
+    with pytest.raises(ValueError):
+        replace(denying)
+    denying.assert_not_called()
+    execute.assert_not_called()
+    assert _snapshot(successor_builds) == altered
+    private_write(successor_retained, retained_source)
+
+    successor_before = _snapshot(successor_builds)
+    with pytest.raises(ValueError):
+        replace(denying)
+    denying.assert_called_once()
+    execute.assert_not_called()
+    assert _snapshot(successor_builds) == successor_before
+
+    with pytest.raises(ValueError):
+        replace(lambda request: (_digest(factory_review._encode(request)), lambda: False))
+    execute.assert_not_called()
+    assert _snapshot(successor_builds) == successor_before
+    admission = Mock(side_effect=admit)
+    proposal = replace(admission)
+    admission.assert_called_once()
+    execute.assert_called_once_with(prompt, requests[0])
+    assert proposal["state"] == "review_required"
+    assert proposal["retry_authorized"] is proposal["live_dispatch_authorized"] is False
+    proposed_sources = {"left.py": source + "\n\n" + replacement.decode(), "right.py": retained_source.decode()}
+    assert proposal["files"] == {path: _digest(text.encode()) for path, text in proposed_sources.items()}
+    assert "def synthetic()" not in json.dumps(proposal) and "def retained()" not in json.dumps(proposal)
+    persisted = json.loads(saved.read_bytes())
+    assert saved.read_bytes() == factory_review._encode(persisted)
+    assert persisted["result"] == proposal and persisted["sources"] == proposed_sources
+    assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in (marker, saved))
+    successor_after = _snapshot(successor_builds)
+    assert set(successor_after) - set(successor_before) == {
+        marker.relative_to(successor_builds), saved.relative_to(successor_builds),
+    }
+    assert all(successor_after[path] == original for path, original in successor_before.items()
+               if original[1] is not None)
+    with pytest.raises(ValueError):
+        replace(admission)
+    admission.assert_called_once()
+    execute.assert_called_once()
+    assert _snapshot(successor_builds) == successor_after
+    assert _snapshot(builds) == evidence_before and _snapshot(state) == before
+
     # The same verifier accepts a separately pinned, resumed source rejection.
     record["rejected_slot"] = record.pop("failed_slot")
     record.update(rejection="invalid_python", rejected_output_sha256=_digest(b"invalid"))
@@ -1534,7 +1655,6 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     private_write(test, b"wrong\n")
     refuse_scope(args)
     private_write(test, b"pass\n")
-    from unittest.mock import Mock
     from hermes_cli.factory_outcome import _git_blob_oid
     from tests.cli.test_factory_budget import receipt as quota_receipt
 
