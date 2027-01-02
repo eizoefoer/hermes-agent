@@ -1556,9 +1556,12 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     proposed_sources = {"left.py": source + "\n\n" + replacement.decode(), "right.py": retained_source.decode()}
     assert proposal["files"] == {path: _digest(text.encode()) for path, text in proposed_sources.items()}
     assert "def synthetic()" not in json.dumps(proposal) and "def retained()" not in json.dumps(proposal)
-    persisted = json.loads(saved.read_bytes())
-    assert saved.read_bytes() == factory_review._encode(persisted)
-    assert persisted["result"] == proposal and persisted["sources"] == proposed_sources
+    package = saved.read_bytes()
+    replacement_pin = _digest(package)
+    persisted = json.loads(package)
+    assert package == factory_review._encode(persisted)
+    assert proposal == dict(persisted["result"], replacement_sha256=replacement_pin)
+    assert persisted["sources"] == proposed_sources
     assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in (marker, saved))
     successor_after = _snapshot(successor_builds)
     assert set(successor_after) - set(successor_before) == {
@@ -1572,6 +1575,59 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     execute.assert_called_once()
     assert _snapshot(successor_builds) == successor_after
     assert _snapshot(builds) == evidence_before and _snapshot(state) == before
+
+    # Read back a separately pinned handoff through the normal CLI.
+    def readback_options(pin):
+        return successor_options + ["--replacement-sha256", pin]
+
+    def refuse_readback(args):
+        snapshot = _snapshot(successor_builds)
+        with pytest.raises(SystemExit):
+            invoke(args)
+        assert capsys.readouterr().out == ""
+        assert _snapshot(successor_builds) == snapshot and _snapshot(state) == before
+
+    with monkeypatch.context() as patch:
+        dispatch = Mock(side_effect=AssertionError("replacement readback cannot dispatch"))
+        patch.setattr(private_preview, "replace_named_worker", dispatch)
+        assert invoke(readback_options(replacement_pin)) == proposal
+        assert _snapshot(successor_builds) == successor_after and _snapshot(state) == before
+        refuse_readback(readback_options("0" * 64))
+        refuse_readback(qualification_options(review_pin) + ["--replacement-sha256", replacement_pin])
+        unscoped = readback_options(replacement_pin)
+        context_index = unscoped.index("--context-sha256")
+        refuse_readback(unscoped[:context_index] + unscoped[context_index + 2:])
+
+        marker_raw = marker.read_bytes()
+        private_write(marker, factory_review._encode(dict(json.loads(marker_raw), prompt_sha256="0" * 64)))
+        refuse_readback(readback_options(replacement_pin))
+        private_write(marker, marker_raw)
+
+        changed_source = proposed_sources["right.py"] + "\n"
+        changed_sources = {**proposed_sources, "right.py": changed_source}
+        changed_files = {**proposal["files"], "right.py": _digest(changed_source.encode())}
+        changed_package = factory_review._encode(dict(
+            persisted, sources=changed_sources, result=dict(persisted["result"], files=changed_files),
+        ))
+        private_write(saved, changed_package)
+        refuse_readback(readback_options(_digest(changed_package)))
+
+        previous_response = json.loads((qualification / "response.json").read_bytes())
+        stale = dict(json.loads(persisted["response"]), response_id=previous_response["response_id"])
+        paid = json.loads(persisted["response"])
+        paid["usage"]["cost"] = 0.01
+        for response in (stale, paid):
+            response_raw = _encode(response)
+            changed_package = factory_review._encode(dict(
+                persisted, response=response_raw.decode(),
+                result=dict(persisted["result"], response_sha256=_digest(response_raw)),
+            ))
+            private_write(saved, changed_package)
+            refuse_readback(readback_options(_digest(changed_package)))
+        private_write(saved, package)
+        assert invoke(readback_options(replacement_pin)) == proposal
+        dispatch.assert_not_called()
+        execute.assert_called_once()
 
     # The same verifier accepts a separately pinned, resumed source rejection.
     record["rejected_slot"] = record.pop("failed_slot")

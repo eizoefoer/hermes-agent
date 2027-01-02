@@ -11980,6 +11980,11 @@ def main():
             recovery.add_argument("--checkpoint-sha256")
             recovery.add_argument("--claim-sha256")
             recovery.add_argument("--qualification-sha256")
+            recovery.add_argument(
+                "--replacement-sha256",
+                help="With all four match options, verify a completed replacement against the independent "
+                     "package digest retained at handoff. Returns review metadata only, never runs a worker.",
+            )
             parser.add_argument("--state-dir", type=Path, required=True)
         else:
             parser.epilog = "For named tasks see hermes factory prepare-intake --help."

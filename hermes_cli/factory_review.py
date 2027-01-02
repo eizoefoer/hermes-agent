@@ -1814,7 +1814,16 @@ def _run_one(args, *, now, expected_generation=None, admission=None, match=False
 
 def command(args):
     try:
-        result = _prepare_intake(args) if args.action == "prepare-intake" else run(args, now=datetime.now(timezone.utc))
+        if args.action == "prepare-intake":
+            pin = getattr(args, "replacement_sha256", None)
+            if pin is not None:
+                from hermes_cli.private_preview import verify_named_replacement
+
+                result = verify_named_replacement(args, replacement_sha256=pin)
+            else:
+                result = _prepare_intake(args)
+        else:
+            result = run(args, now=datetime.now(timezone.utc))
     except (ValueError, TypeError, AttributeError, OSError, RuntimeError, ImportError,
             KeyError, IndexError, OverflowError):
         raise SystemExit("Factory review refused. Check the run, private directory, pins and phase.") from None
