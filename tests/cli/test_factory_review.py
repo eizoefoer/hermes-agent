@@ -1506,7 +1506,7 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
         assert not marker.exists()
         request_pin = factory_review.digest(factory_review._encode(request))
         requests.append(request_pin)
-        return request_pin
+        return request_pin, lambda: True
 
     def respond(prompt_bytes, request_pin):
         assert prompt_bytes == prompt and request_pin == requests[-1]
@@ -1526,7 +1526,7 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
         return private_preview.replace_named_worker(successor_args, intake_sha256=intake_pin,
                                                    admit=admission, execute=execute)
 
-    denying = Mock(return_value="0" * 64)
+    denying = Mock(return_value=("0" * 64, lambda: True))
     private_write(successor_retained, retained_source + b" ")
     altered = _snapshot(successor_builds)
     with pytest.raises(ValueError):
@@ -1543,6 +1543,10 @@ def test_bind_intake_scope(tmp_path, monkeypatch, capsys):
     execute.assert_not_called()
     assert _snapshot(successor_builds) == successor_before
 
+    with pytest.raises(ValueError):
+        replace(lambda request: (_digest(factory_review._encode(request)), lambda: False))
+    execute.assert_not_called()
+    assert _snapshot(successor_builds) == successor_before
     admission = Mock(side_effect=admit)
     proposal = replace(admission)
     admission.assert_called_once()

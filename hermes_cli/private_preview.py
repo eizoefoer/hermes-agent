@@ -1055,7 +1055,8 @@ def replace_named_worker(args, *, intake_sha256, admit, execute):
 
     The operator owns the canonical builds root and verifies the failed job,
     sibling inspections, live account, reserve, owner scope and route in admit.
-    It must hold its normal foreground lock throughout. Only a qualified public
+    Admission returns the exact request digest and a freshness check under
+    the existing builds lock. The operator holds its foreground lock throughout. Only a qualified public
     prompt and opaque request pin may reach the one-shot transport. The output
     is an inert review handoff, never a successful execution or join receipt.
     """
@@ -1117,10 +1118,16 @@ def replace_named_worker(args, *, intake_sha256, admit, execute):
         encoded = review._encode(request)
         pin = digest(encoded)
         unchanged()
-        require(admit(document(encoded)) == pin)
-        require(review._save(slot, started, None, encoded, can_create=unchanged, exact_mode=True))
+        approval = admit(document(encoded))
+        require(type(approval) is tuple and len(approval) == 2 and approval[0] == pin and callable(approval[1]))
+        current = approval[1]
+
+        def eligible():
+            return unchanged() and current() is True
+
+        require(review._save(slot, started, None, encoded, can_create=eligible, exact_mode=True))
         # Any interruption or ambiguous transport outcome spends the successor.
-        require(read(started) == encoded)
+        require(read(started) == encoded and eligible())
         data = execute(prompt, pin)
         require(type(data) is bytes and 0 < len(data) <= 65536)
         response = document(data)
