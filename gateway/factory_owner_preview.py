@@ -681,7 +681,12 @@ def register(ctx):
         text = getattr(event, "text", None)
         feedback = is_preview_feedback(text)
         decision = lesson is not None and is_review_preference(text)
-        if not decision and not feedback and text not in PREVIEW_READ_REQUESTS and text != "/factory_preview build":
+        # Invalid named briefs can only select static help, never intake.
+        invalid_brief = (not feedback and isinstance(text, str) and len(text) <= 4096
+                         and text.startswith("/factory_preview feedback New(")
+                         and text.isascii() and text.isprintable() and not text.endswith(" "))
+        if not (decision or feedback or invalid_brief or text in PREVIEW_READ_REQUESTS
+                or text == "/factory_preview build"):
             return
         try:
             args = text.partition(" ")[2]
@@ -694,13 +699,13 @@ def register(ctx):
                     or type(raw.message_id) is not int or raw.message_id <= last_id
                     or str(raw.message_id) != source.message_id or event.message_id != source.message_id):
                 return
-            if decision:
+            if decision or invalid_brief:
                 if (event.message_type.value != "command" or not fresh_direct_message(raw, ready)
                         or not direct_owner_message(raw, owner)
                         or not any(e.type == "bot_command" and e.offset == 0 and e.length == len("/factory_preview")
                                    for e in raw.entities)):
                     return
-                action = "lesson"
+                action = "lesson" if decision else "brief_help"
             elif text in PREVIEW_READ_REQUESTS and (event.message_type.value == "text" or action == "result."):
                 # Telegram can deliver pasted slash text without a command entity.
                 # After normal authorized dispatch this may only show static help.
@@ -736,6 +741,12 @@ def register(ctx):
             # PTB logs complete API parameters and responses at debug level.
             if bot._LOGGER.isEnabledFor(logging.DEBUG):
                 _LOG.warning("Factory owner delivery disabled during transport debug logging")
+                return
+            if action == "brief_help":
+                await _reply(bot, owner, (
+                    "Request not saved. Use at most 240 characters after feedback, including New(task-name). "
+                    "Use English letters, digits, spaces and only these punctuation marks: , . ' ! ? ( ) -"
+                ))
                 return
             if action == "lesson":
                 try:
