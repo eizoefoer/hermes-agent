@@ -1103,6 +1103,33 @@ async def test_named_status_shows_only_current_sealed_build(monkeypatch, tmp_pat
     assert url not in drifted
     assert goal in drifted and "Next blocker" in drifted and "build unavailable" in drifted
 
+    # Only a fresh registration of the installer-bound projection can expose it.
+    module = plugin_dir / "__init__.py"
+    module.write_bytes(b"# fixture\n")
+    module.chmod(0o400)
+    identity = hashlib.sha256(b"factory-intake-v1:42:56:sample").hexdigest()
+    raw = (tmp_path / "factory-intake" / identity / (identity + ".json")).read_bytes()
+    record = dict(receipt_sha256=hashlib.sha256(raw).hexdigest(), source_release="c" * 40,
+                  plugin_sha256=hashlib.sha256(module.read_bytes()).hexdigest(),
+                  preview_path="/tools/sample", artifact_sha256="d" * 64)
+    seal = plugin_dir / "standalone-task.json"
+    seal.write_bytes((json.dumps(record, sort_keys=True) + "\n").encode())
+    seal.chmod(0o400)
+    assert "Standalone preview" not in await command("Status(sample)", 11)
+    bindings, bot, event = _registered_preview("feedback")
+    bot.send_message = AsyncMock(side_effect=send_message)
+    result = await command("Status(sample)", 12)
+    assert "Standalone preview" in result and "https://example.invalid/tools/sample" in result
+    assert "under review" in result and url not in result
+    await command("New(other) Show a different total.", 13)
+    assert "/tools/sample" not in await command("Status(other)", 14)
+    seal.unlink()
+    assert "/tools/sample" not in await command("Status(sample)", 15)
+    record["preview_path"] = "//external.invalid/sample"
+    seal.write_bytes((json.dumps(record, sort_keys=True) + "\n").encode())
+    seal.chmod(0o400)
+    assert plugin._task_release(standalone=True) is None
+
 
 def test_named_release_status(monkeypatch, tmp_path):
     if not hasattr(os, "geteuid") or not hasattr(os, "O_NOFOLLOW"):

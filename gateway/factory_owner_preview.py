@@ -22,6 +22,7 @@ import weakref
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .factory_pilot import (
     PREVIEW_READ_REQUESTS,
@@ -379,13 +380,17 @@ def _publish_intake(parent, identity, data):
         os.close(fd)
 
 
-def _task_release():
-    """Read a private installer projection. This never grants execution or selects a URL."""
+def _task_release(*, standalone=False):
+    """Read installer-owned status. An intake cannot supply a destination."""
     folder = Path(__file__).parent
     try:
-        raw = _private_bytes(folder / "released-task.json", mode=0o400)
+        filename = "standalone-task.json" if standalone else "released-task.json"
+        raw = _private_bytes(folder / filename, mode=0o400)
         record = json.loads(raw)
-        if (not isinstance(record, dict) or set(record) != {"receipt_sha256", "source_release", "plugin_sha256"}
+        fields = {"receipt_sha256", "source_release", "plugin_sha256"}
+        if standalone:
+            fields.update(("preview_path", "artifact_sha256"))
+        if (not isinstance(record, dict) or set(record) != fields
                 or raw != (json.dumps(record, sort_keys=True) + "\n").encode("ascii")
                 or not re.fullmatch("[0-9a-f]{64}", record["receipt_sha256"])
                 or not re.fullmatch("[0-9a-f]{40}", record["source_release"])):
@@ -393,13 +398,19 @@ def _task_release():
         plugin = _private_bytes(folder / "__init__.py", mode=0o400, limit=128 * 1024)
         if hashlib.sha256(plugin).hexdigest() != record["plugin_sha256"]:
             return None
+        if standalone:
+            path = record["preview_path"]
+            if (not re.fullmatch(r"/[a-z][a-z0-9-]{0,31}/[a-z][a-z0-9-]{0,31}", path)
+                    or not re.fullmatch("[0-9a-f]{64}", record["artifact_sha256"])):
+                return None
+            return record["receipt_sha256"], record["source_release"], path, record["artifact_sha256"]
         return record["receipt_sha256"], record["source_release"]
     except (OSError, ValueError, TypeError, RecursionError, RuntimeError):
         return None
 
 
 def _intake_reply(owner, bot, request, message_id, sent_at, *, dashboard=False,
-                  completed=None, task_release=None):
+                  completed=None, task_release=None, standalone=None):
     """Independent of the displayed preview. Message content stays inert."""
     match = re.fullmatch(r"(New|Status)\(([a-z][a-z0-9-]{0,31})\)(?: ([A-Za-z].*))?", request)
     if not match:
@@ -453,6 +464,12 @@ def _intake_reply(owner, bot, request, message_id, sent_at, *, dashboard=False,
                          f"Private preview: {destination}\n"
                          f"Build receipt: {receipt}")
             pin = hashlib.sha256(raw).hexdigest()
+            if standalone is not None and standalone[0] == pin:
+                # Never show an unrelated previous build alongside this task's link.
+                return (f"Factory · {task}\nStandalone preview · {standalone[1][:12]}\n"
+                        f"{standalone[2]}\n"
+                        "This preview was supplied separately. The worker request remains under review.\n"
+                        f"Brief SHA-256: {pin}")
             status = ("Next blocker — scope and worker plan need review. "
                       "Execution requires separate approval and capacity.")
             if task_release is not None and task_release[0] == pin:
@@ -664,6 +681,7 @@ def register(ctx):
     invocations = _invocation_summary(lesson)
     released = rpc or lesson is not None
     task_release = _task_release() if released else None
+    standalone = _task_release(standalone=True) if released else None
 
     def current_result():
         return _validated_result(released=True)[:3] if released else _read_result()
@@ -773,9 +791,16 @@ def register(ctx):
                         verified = None
                         if args.startswith("feedback Status(") and task_release and task_release == _task_release():
                             verified = task_release
+                        preview = None
+                        if (args.startswith("feedback Status(") and standalone
+                                and standalone == _task_release(standalone=True)):
+                            origin = urlsplit(destination)
+                            if origin.scheme == "https" and origin.hostname and origin.username is None:
+                                preview = (standalone[0], standalone[1],
+                                           origin._replace(path=standalone[2], query="", fragment="").geturl())
                         reply = _intake_reply(
                             owner, bot_id, args.partition(" ")[2], last_id, sent_at,
-                            dashboard=released, completed=completed, task_release=verified,
+                            dashboard=released, completed=completed, task_release=verified, standalone=preview,
                         )
                     except (OSError, ValueError, KeyError, TypeError, RecursionError):
                         reply = "Task intake unconfirmed. Check status before submitting again."
