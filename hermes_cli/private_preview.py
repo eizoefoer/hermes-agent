@@ -1125,6 +1125,7 @@ def replace_named_worker(args, *, intake_sha256, admit, execute):
         def eligible():
             return unchanged() and current() is True
 
+        require(current() is True)
         require(review._save(slot, started, None, encoded, can_create=eligible, exact_mode=True))
         # Any interruption or ambiguous transport outcome spends the successor.
         require(read(started) == encoded and eligible())
