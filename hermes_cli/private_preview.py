@@ -1060,16 +1060,34 @@ def replace_named_worker(args, *, intake_sha256, admit, execute):
     prompt and opaque request pin may reach the one-shot transport. The output
     is an inert review handoff, never a successful execution or join receipt.
     """
+    from hermes_cli.factory_comparison import require
+
+    require(callable(admit) and callable(execute))
+    return _named_replacement(args, intake_sha256=intake_sha256, dispatch=(admit, execute))
+
+
+def verify_named_replacement(args, *, replacement_sha256):
+    """Reconstruct the sealed review handoff without a transport or a new reservation."""
+    from hermes_cli.factory_comparison import require
+    from hermes_cli.factory_outcome import _matches, _SHA256
+
+    require(_matches(_SHA256, replacement_sha256))
+    return _named_replacement(args, replacement_sha256=replacement_sha256)
+
+
+def _named_replacement(args, *, intake_sha256=None, dispatch=None, replacement_sha256=None):
     import fcntl
     from hermes_cli import factory_review as review
     from hermes_cli.factory_comparison import digest, document, require, _worker_edit
     from hermes_cli.factory_outcome import _arms, _plan_prompt
     from hermes_cli.factory_pro100 import _POLICY
 
-    require(callable(admit) and callable(execute) and args.failed_builds is not None)
+    reading = dispatch is None
+    require(reading == (replacement_sha256 is not None) and args.failed_builds is not None)
     receipt = review._prepare_intake(args)
     match = receipt.pop("recovery")
-    require(review._intake_pin(receipt) == intake_sha256 and match["failure_kind"] == "execution_error")
+    intake_pin = review._intake_pin(receipt)
+    require((reading or intake_pin == intake_sha256) and match["failure_kind"] == "execution_error")
     root = args.failed_builds.absolute()
     brief = match["brief_sha256"]
     failed, sibling = match["failed_slot"], match["retained_slot"]
@@ -1079,7 +1097,7 @@ def replace_named_worker(args, *, intake_sha256, admit, execute):
     with review._directory(root) as parent, review._directory(Path(brief), parent=parent) as slot:
         # Exclusive publication is the durable guard. The nonblocking lock also
         # excludes competing recoveries during the final checks and execution.
-        fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(parent, (fcntl.LOCK_SH if reading else fcntl.LOCK_EX) | fcntl.LOCK_NB)
 
         def read(name):
             return review._read(Path(name), parent=slot, private=True)
@@ -1091,7 +1109,8 @@ def replace_named_worker(args, *, intake_sha256, admit, execute):
                     and os.path.samestat(os.fstat(slot), (root / brief).lstat()))
             return True
 
-        require(not {started.name, finished.name}.intersection(os.listdir(slot)))
+        if not reading:
+            require(not {started.name, finished.name}.intersection(os.listdir(slot)))
         claim = read("resume.json" if "resume.json" in os.listdir(slot) else "capacity.json")
         budget = document(claim)["budget"]
         require(digest(claim) == match["claim_sha256"] and budget.get("policy") == _POLICY)
@@ -1112,24 +1131,30 @@ def replace_named_worker(args, *, intake_sha256, admit, execute):
         require(digest(previous) == binding["transport_sha256"]["response.json"]
                 and digest(prompt) == identity["prompt_sha256"]
                 and identity["slot"] == failed and identity["task_id"] == match["task_id"])
-        request = dict(match, identity=identity, intake_sha256=intake_sha256,
+        request = dict(match, identity=identity, intake_sha256=intake_pin,
                        prompt_sha256=digest(prompt), account_sha256=budget["account_sha256"],
                        max_attempts=1, paid_fallback=False)
         encoded = review._encode(request)
         pin = digest(encoded)
         unchanged()
-        approval = admit(document(encoded))
-        require(type(approval) is tuple and len(approval) == 2 and approval[0] == pin and callable(approval[1]))
-        current = approval[1]
+        if reading:
+            stored = read(finished)
+            require(read(started) == encoded and digest(stored) == replacement_sha256)
+            data = document(stored)["response"].encode()
+        else:
+            admit, execute = dispatch
+            approval = admit(document(encoded))
+            require(type(approval) is tuple and len(approval) == 2 and approval[0] == pin and callable(approval[1]))
+            current = approval[1]
 
-        def eligible():
-            return unchanged() and current() is True
+            def eligible():
+                return unchanged() and current() is True
 
-        require(current() is True)
-        require(review._save(slot, started, None, encoded, can_create=eligible, exact_mode=True))
-        # Any interruption or ambiguous transport outcome spends the successor.
-        require(read(started) == encoded and eligible())
-        data = execute(prompt, pin)
+            require(current() is True)
+            require(review._save(slot, started, None, encoded, can_create=eligible, exact_mode=True))
+            # Any interruption or ambiguous transport outcome spends the successor.
+            require(read(started) == encoded and eligible())
+            data = execute(prompt, pin)
         require(type(data) is bytes and 0 < len(data) <= 65536)
         response = document(data)
         expected = dict(phase="replacement", identity=identity, request_sha256=pin)
@@ -1145,7 +1170,7 @@ def replace_named_worker(args, *, intake_sha256, admit, execute):
         edit = _worker_edit(arms[failed], candidate)
         files = {arms[failed]["path"]: edit, arms[sibling]["path"]: retained}
         require(len(files) == 2)
-        result = dict(match, intake_sha256=intake_sha256, request_sha256=pin,
+        result = dict(match, intake_sha256=intake_pin, request_sha256=pin,
                       provider=identity["provider"], model=identity["alternate"],
                       upstream=identity["upstream"], route=identity["route"],
                       response_sha256=digest(data), candidate_sha256=digest(candidate),
@@ -1153,6 +1178,11 @@ def replace_named_worker(args, *, intake_sha256, admit, execute):
         package = review._encode(dict(result=result, sources={p: b.decode() for p, b in files.items()},
                                       response=data.decode()))
         require(read(started) == encoded and read("retained-worker.py.txt") == retained)
-        require(review._save(slot, finished, None, package, can_create=unchanged, exact_mode=True))
-        require(read(finished) == package)
-        return result
+        if reading:
+            # Compare the entire canonical package, including both edits, rather
+            # than trusting a supplied summary or merely hashing stored bytes.
+            require(stored == package and unchanged())
+        else:
+            require(review._save(slot, finished, None, package, can_create=unchanged, exact_mode=True))
+        require(read(finished) == package and read(started) == encoded)
+        return dict(result, replacement_sha256=digest(package))
