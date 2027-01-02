@@ -1148,3 +1148,36 @@ def test_named_release_status(monkeypatch, tmp_path):
                                    dashboard=True, task_release=plugin._task_release())
     assert "Source release" not in drifted
     assert "scope and worker plan need review" in drifted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("goal", ["Compare totals/averages.", "Compare totals; show averages.", "A" * 229])
+async def test_named_intake_guidance_for_rejected_brief(owner_feedback_preview, tmp_path, goal):
+    preview = owner_feedback_preview
+    action = "feedback New(sample) " + goal
+    preview.set_message(action, 11)
+    preview.observe()
+    preview.send.assert_not_awaited()
+    await preview.dispatch(action)
+    preview.send.assert_awaited_once()
+    text = preview.send.await_args.kwargs["text"]
+    assert text.startswith("Request not saved.") and "240" in text and goal not in text
+    await preview.dispatch(action)
+    preview.send.assert_awaited_once()
+    assert not (tmp_path / "factory-intake").exists() and not preview.path.parent.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["nonowner", "entity", "changed"])
+async def test_named_intake_guidance_requires_owner_witness(owner_feedback_preview, reason):
+    preview = owner_feedback_preview
+    action = "feedback New(sample) Compare totals/averages."
+    preview.set_message(action, 12)
+    event = preview.event
+    if reason == "nonowner":
+        event.raw_message.from_user.id = event.raw_message.chat.id = 43
+    elif reason == "entity":
+        event.raw_message.entities = []
+    preview.observe()
+    await preview.dispatch(action + " changed" if reason == "changed" else action)
+    preview.send.assert_not_awaited()
