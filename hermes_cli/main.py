@@ -11980,7 +11980,13 @@ def main():
             recovery.add_argument("--checkpoint-sha256")
             recovery.add_argument("--claim-sha256")
             recovery.add_argument("--qualification-sha256")
-            recovery.add_argument(
+            replacement = recovery.add_mutually_exclusive_group()
+            replacement.add_argument(
+                "--replacement-intake-sha256",
+                help="With all four match options, supply the original prepared intake receipt digest "
+                     "to derive the unspent replacement request digest for review. Never reserves or executes.",
+            )
+            replacement.add_argument(
                 "--replacement-sha256",
                 help="With all four match options, verify a completed replacement against the independent "
                      "package digest retained at handoff. Returns review metadata only, never runs a worker.",

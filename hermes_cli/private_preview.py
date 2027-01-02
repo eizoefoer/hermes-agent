@@ -1066,6 +1066,15 @@ def replace_named_worker(args, *, intake_sha256, admit, execute):
     return _named_replacement(args, intake_sha256=intake_sha256, dispatch=(admit, execute))
 
 
+def prepare_named_replacement(args, *, intake_sha256):
+    """Derive the exact request pin for independent review, without admission."""
+    from hermes_cli.factory_comparison import require
+    from hermes_cli.factory_outcome import _matches, _SHA256
+
+    require(_matches(_SHA256, intake_sha256))
+    return _named_replacement(args, intake_sha256=intake_sha256)
+
+
 def verify_named_replacement(args, *, replacement_sha256):
     """Reconstruct the sealed review handoff without a transport or a new reservation."""
     from hermes_cli.factory_comparison import require
@@ -1082,12 +1091,12 @@ def _named_replacement(args, *, intake_sha256=None, dispatch=None, replacement_s
     from hermes_cli.factory_outcome import _arms, _plan_prompt
     from hermes_cli.factory_pro100 import _POLICY
 
-    reading = dispatch is None
-    require(reading == (replacement_sha256 is not None) and args.failed_builds is not None)
+    verifying = replacement_sha256 is not None
+    require(args.failed_builds is not None and (not verifying or dispatch is None))
     receipt = review._prepare_intake(args)
     match = receipt.pop("recovery")
     intake_pin = review._intake_pin(receipt)
-    require((reading or intake_pin == intake_sha256) and match["failure_kind"] == "execution_error")
+    require((verifying or intake_pin == intake_sha256) and match["failure_kind"] == "execution_error")
     root = args.failed_builds.absolute()
     brief = match["brief_sha256"]
     failed, sibling = match["failed_slot"], match["retained_slot"]
@@ -1097,7 +1106,7 @@ def _named_replacement(args, *, intake_sha256=None, dispatch=None, replacement_s
     with review._directory(root) as parent, review._directory(Path(brief), parent=parent) as slot:
         # Exclusive publication is the durable guard. The nonblocking lock also
         # excludes competing recoveries during the final checks and execution.
-        fcntl.flock(parent, (fcntl.LOCK_SH if reading else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        fcntl.flock(parent, (fcntl.LOCK_SH if dispatch is None else fcntl.LOCK_EX) | fcntl.LOCK_NB)
 
         def read(name):
             return review._read(Path(name), parent=slot, private=True)
@@ -1109,8 +1118,11 @@ def _named_replacement(args, *, intake_sha256=None, dispatch=None, replacement_s
                     and os.path.samestat(os.fstat(slot), (root / brief).lstat()))
             return True
 
-        if not reading:
+        def unspent():
             require(not {started.name, finished.name}.intersection(os.listdir(slot)))
+
+        if not verifying:
+            unspent()
         claim = read("resume.json" if "resume.json" in os.listdir(slot) else "capacity.json")
         budget = document(claim)["budget"]
         require(digest(claim) == match["claim_sha256"] and budget.get("policy") == _POLICY)
@@ -1137,7 +1149,10 @@ def _named_replacement(args, *, intake_sha256=None, dispatch=None, replacement_s
         encoded = review._encode(request)
         pin = digest(encoded)
         unchanged()
-        if reading:
+        if dispatch is None and not verifying:
+            unspent()
+            return dict(match, intake_sha256=intake_pin, request_sha256=pin)
+        if verifying:
             stored = read(finished)
             require(read(started) == encoded and digest(stored) == replacement_sha256)
             data = document(stored)["response"].encode()
@@ -1178,7 +1193,7 @@ def _named_replacement(args, *, intake_sha256=None, dispatch=None, replacement_s
         package = review._encode(dict(result=result, sources={p: b.decode() for p, b in files.items()},
                                       response=data.decode()))
         require(read(started) == encoded and read("retained-worker.py.txt") == retained)
-        if reading:
+        if verifying:
             # Compare the entire canonical package, including both edits, rather
             # than trusting a supplied summary or merely hashing stored bytes.
             require(stored == package and unchanged())

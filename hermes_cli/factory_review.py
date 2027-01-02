@@ -1816,7 +1816,14 @@ def command(args):
     try:
         if args.action == "prepare-intake":
             pin = getattr(args, "replacement_sha256", None)
-            if pin is not None:
+            intake = getattr(args, "replacement_intake_sha256", None)
+            if intake is not None:
+                from hermes_cli.private_preview import prepare_named_replacement
+
+                if pin is not None:
+                    raise ValueError("Conflicting replacement phases")
+                result = prepare_named_replacement(args, intake_sha256=intake)
+            elif pin is not None:
                 from hermes_cli.private_preview import verify_named_replacement
 
                 result = verify_named_replacement(args, replacement_sha256=pin)
